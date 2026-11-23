@@ -97,6 +97,10 @@ pub struct Session {
     /// Profil actif (0 = profil principal).
     #[serde(default)]
     pub profile: u64,
+    /// Session lue dans `~/.ssh/config` et tenue à jour avec ce fichier.
+    /// Modifiée dans Ferroterm, elle s'en détache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_config: bool,
 }
 
 /// Profil de connexion d'une session : où et comment se connecter. Une même
@@ -383,6 +387,18 @@ impl SessionExport {
     }
 }
 
+/// Groupe où sont rangées les sessions lues dans `~/.ssh/config`.
+pub const SSH_CONFIG_FOLDER: &str = "OpenSSH";
+
+/// Bilan d'une synchronisation avec `~/.ssh/config`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SshConfigSync {
+    /// Des sessions ont été ajoutées, modifiées ou retirées.
+    pub changed: bool,
+    /// Sessions retirées (hôte disparu du fichier).
+    pub removed: Vec<u64>,
+}
+
 /// Bilan d'un import de sessions.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ImportReport {
@@ -414,6 +430,10 @@ pub struct SessionStore {
     /// Coloration des mots-clés dans les terminaux.
     #[serde(default)]
     pub highlighting: crate::highlight::Highlighting,
+    /// Hôtes de `~/.ssh/config` dont la session a été supprimée : ils ne sont
+    /// plus repris, tant qu'ils restent dans le fichier.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_config_hidden: Vec<String>,
     #[serde(default)]
     next_id: u64,
     #[serde(skip)]
@@ -513,7 +533,59 @@ impl SessionStore {
     }
 
     pub fn remove(&mut self, id: u64) {
+        if let Some(session) = self.get(id).filter(|s| s.ssh_config) {
+            let alias = session.name.clone();
+            self.ssh_config_hidden.push(alias);
+        }
         self.sessions.retain(|s| s.id != id);
+    }
+
+    /// Met les sessions de `~/.ssh/config` en accord avec ses hôtes : ajout des
+    /// nouveaux (groupe [`SSH_CONFIG_FOLDER`]), mise à jour des autres, retrait
+    /// de ceux qui ont disparu. Une session détachée (modifiée dans Ferroterm)
+    /// ou supprimée n'est pas recréée.
+    pub fn sync_ssh_config(&mut self, hosts: &[crate::ssh_config::Host]) -> SshConfigSync {
+        let mut report = SshConfigSync::default();
+        let known = |alias: &str| hosts.iter().any(|h| h.alias == alias);
+        let hidden_before = self.ssh_config_hidden.len();
+        self.ssh_config_hidden.retain(|alias| known(alias));
+        report.changed |= self.ssh_config_hidden.len() != hidden_before;
+
+        let hidden = self.ssh_config_hidden.clone();
+        let stale = |s: &Session| s.ssh_config && (!known(&s.name) || hidden.contains(&s.name));
+        report.removed = self.sessions.iter().filter(|s| stale(s)).map(|s| s.id).collect();
+        self.sessions.retain(|s| !stale(s));
+        report.changed |= !report.removed.is_empty();
+
+        for host in hosts.iter().filter(|h| !hidden.contains(&h.alias)) {
+            let linked = self.sessions.iter_mut().find(|s| s.ssh_config && s.name == host.alias);
+            if let Some(session) = linked {
+                let before = (&session.host, session.port, &session.username, &session.key_path);
+                if before != (&host.host, host.port, &host.user, &host.key) {
+                    session.host = host.host.clone();
+                    session.port = host.port;
+                    session.username = host.user.clone();
+                    session.key_path = host.key.clone();
+                    report.changed = true;
+                }
+                continue;
+            }
+            let detached = self.sessions.iter().any(|s| s.folder == SSH_CONFIG_FOLDER && s.name == host.alias);
+            if !detached {
+                self.insert(Session {
+                    name: host.alias.clone(),
+                    folder: SSH_CONFIG_FOLDER.into(),
+                    host: host.host.clone(),
+                    port: host.port,
+                    username: host.user.clone(),
+                    key_path: host.key.clone(),
+                    ssh_config: true,
+                    ..Default::default()
+                });
+                report.changed = true;
+            }
+        }
+        report
     }
 
     /// Vrai si le groupe existe : créé explicitement, ou contenant (lui ou un
@@ -604,6 +676,8 @@ impl SessionStore {
                 let profiles = s.profiles();
                 let active = s.profile;
                 s.set_profiles(profiles, active);
+                // Le fichier ~/.ssh/config de ce poste n'est pas celui d'origine.
+                s.ssh_config = false;
                 s
             })
             .collect();
@@ -825,5 +899,44 @@ mod tests {
         let json = serde_json::to_string(&ftp).unwrap();
         assert!(json.contains(r#""protocol":"ftp""#) && json.contains(r#""tls":"implicit""#), "{json}");
         assert_eq!(serde_json::from_str::<Session>(&json).unwrap(), ftp);
+    }
+
+    #[test]
+    fn ssh_config_sync_follows_the_file() {
+        use crate::ssh_config::Host;
+        let host = |alias: &str, port: u16| Host {
+            alias: alias.into(),
+            host: format!("{alias}.example.com"),
+            port,
+            user: "admin".into(),
+            key: None,
+        };
+        let mut store = SessionStore::default();
+        let report = store.sync_ssh_config(&[host("web", 22), host("db", 22), host("old", 22)]);
+        assert!(report.changed);
+        assert_eq!(store.sessions.len(), 3);
+        assert!(store.sessions.iter().all(|s| s.ssh_config && s.folder == SSH_CONFIG_FOLDER));
+
+        // Sans changement dans le fichier, rien ne bouge.
+        assert_eq!(store.sync_ssh_config(&[host("web", 22), host("db", 22), host("old", 22)]), SshConfigSync::default());
+
+        // « db » est modifiée dans Ferroterm (détachée), « web » supprimée, « old » retirée du fichier.
+        let db = store.sessions.iter().find(|s| s.name == "db").unwrap().id;
+        store.sessions.iter_mut().find(|s| s.id == db).unwrap().ssh_config = false;
+        let web = store.sessions.iter().find(|s| s.name == "web").unwrap().id;
+        store.remove(web);
+        let old = store.sessions.iter().find(|s| s.name == "old").unwrap().id;
+        let report = store.sync_ssh_config(&[host("web", 22), host("db", 2222), host("new", 22)]);
+        assert_eq!(report.removed, vec![old]);
+        let names: Vec<_> = store.sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["db", "new"]);
+        assert_eq!(store.get(db).unwrap().port, 22);
+        assert_eq!(store.ssh_config_hidden, ["web"]);
+
+        // « web » disparaît du fichier puis y revient : elle est de nouveau reprise.
+        store.sync_ssh_config(&[host("db", 22)]);
+        assert!(store.ssh_config_hidden.is_empty());
+        store.sync_ssh_config(&[host("web", 22), host("db", 22)]);
+        assert!(store.sessions.iter().any(|s| s.name == "web" && s.ssh_config));
     }
 }

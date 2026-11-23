@@ -67,6 +67,11 @@ pub struct FerroApp {
     group_editor: Option<GroupEditor>,
     export_dialog: Option<ExportDialog>,
     import_unlock: Option<ImportUnlock>,
+    /// Fichiers lus de `~/.ssh/config` (avec ses `Include`) et leur date de
+    /// modification lors de la dernière lecture : relus s'ils changent.
+    ssh_config_files: Vec<PathBuf>,
+    ssh_config_stamps: Vec<Option<std::time::SystemTime>>,
+    ssh_config_checked: std::time::Instant,
     notice: Option<(String, String)>,
     confirm: Option<Confirm>,
     mkdir_name: Option<String>,
@@ -509,7 +514,12 @@ impl FerroApp {
             group_widths: Vec::new(),
             restored_widths: Vec::new(),
             persist_workspace: true,
+            ssh_config_files: Vec::new(),
+            ssh_config_stamps: Vec::new(),
+            ssh_config_checked: std::time::Instant::now(),
         };
+        // Avant la restauration des onglets : ils peuvent viser ces sessions.
+        app.sync_ssh_config();
         // `ferroterm --local [--local …]` : un terminal local par occurrence ;
         // `--split` ajoute un second groupe d'onglets à droite (essais, captures).
         // `--macros` ouvre le panneau gauche sur la vue des macros.
@@ -554,6 +564,38 @@ impl FerroApp {
         })
         .response
         .on_hover_text("Ouvrir un terminal sur cette machine");
+    }
+
+    /// Relit `~/.ssh/config` et met ses sessions à jour.
+    fn sync_ssh_config(&mut self) {
+        let Some(config) = crate::ssh_config::load() else { return };
+        self.ssh_config_stamps = crate::ssh_config::stamps(&config.files);
+        self.ssh_config_files = config.files;
+        let report = self.store.sync_ssh_config(&config.hosts);
+        // Leur seul profil est le principal (id 0) : son mot de passe n'a plus d'usage.
+        for id in report.removed {
+            crate::vault::delete(&crate::vault::Secret::Password(id, 0));
+            if self.selected_session == Some(id) {
+                self.selected_session = None;
+            }
+        }
+        if report.changed {
+            self.save_store();
+        }
+    }
+
+    /// Relit `~/.ssh/config` si l'un de ses fichiers a changé (toutes les 3 s au
+    /// plus, y compris quand la fenêtre est inactive).
+    fn watch_ssh_config(&mut self, ctx: &egui::Context) {
+        const PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
+        ctx.request_repaint_after(PERIOD);
+        if self.ssh_config_checked.elapsed() < PERIOD {
+            return;
+        }
+        self.ssh_config_checked = std::time::Instant::now();
+        if crate::ssh_config::stamps(&self.ssh_config_files) != self.ssh_config_stamps {
+            self.sync_ssh_config();
+        }
     }
 
     fn save_store(&mut self) {
@@ -901,6 +943,7 @@ impl FerroApp {
             Action::Duplicate(id) => {
                 if let Some(mut session) = self.store.get(id).cloned() {
                     session.name = format!("{} (copie)", session.name);
+                    session.ssh_config = false;
                     self.editor = Some(Editor::new(session, true));
                 }
             }
@@ -2856,10 +2899,13 @@ impl FerroApp {
 
         if let Some(confirm) = &self.confirm {
             let text = match confirm {
-                Confirm::DeleteSession(id) => format!(
-                    "Supprimer la session « {} » ?",
-                    self.store.get(*id).map(|s| s.name.as_str()).unwrap_or("?")
-                ),
+                Confirm::DeleteSession(id) => match self.store.get(*id) {
+                    Some(s) if s.ssh_config => format!(
+                        "Supprimer la session « {} » ?\nElle vient de ~/.ssh/config, qui n'est pas modifié : elle ne sera plus reprise de ce fichier.",
+                        s.name
+                    ),
+                    s => format!("Supprimer la session « {} » ?", s.map(|s| s.name.as_str()).unwrap_or("?")),
+                },
                 Confirm::DeleteGroup(path) => {
                     let inside = |folder: &str| {
                         folder.strip_prefix(path.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'))
@@ -3428,6 +3474,13 @@ impl FerroApp {
         theme::modal(ctx, Id::unique("editor")).show(ctx, |ui| {
             ui.set_width(660.0);
             ui.heading(if editor.is_new { "Nouvelle session" } else { "Modifier la session" });
+            if editor.session.ssh_config {
+                ui.label(
+                    RichText::new("Session lue dans ~/.ssh/config. Une fois enregistrée ici, elle ne suivra plus les modifications de ce fichier.")
+                        .small()
+                        .color(theme::p().text_dim),
+                );
+            }
             ui.add_space(6.0);
             editor.selected = editor.selected.min(editor.profiles.len().saturating_sub(1));
             let active = editor.active;
@@ -3724,6 +3777,8 @@ impl FerroApp {
         match editor.validate() {
             Ok(mut session) => {
                 let is_new = editor.is_new;
+                // Modifiée ici, une session de ~/.ssh/config ne suit plus le fichier.
+                session.ssh_config = false;
                 // Secrets saisis, par profil : (id, mot de passe, oublier le mot de passe, oublier la phrase de passe).
                 let secrets: Vec<_> = editor
                     .profiles
@@ -3802,6 +3857,7 @@ impl eframe::App for FerroApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.watch_ssh_config(&ctx);
         let outer = ui.max_rect();
         // Hors Windows, la fenêtre n'a pas de cadre système : on dessine ombre,
         // coins arrondis et bordure, sauf si elle occupe tout l'écran.

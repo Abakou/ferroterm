@@ -10,6 +10,7 @@ mod local;
 mod monitor;
 mod session;
 mod ssh;
+mod ssh_config;
 mod terminal;
 mod theme;
 mod vault;
