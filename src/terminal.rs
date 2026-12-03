@@ -47,7 +47,9 @@ const SEARCH_OPTION_SIZE: Vec2 = Vec2::new(22.0, 20.0);
 const SEARCH_COUNT_WIDTH: f32 = 76.0;
 
 
-type CellPos = (u16, u16); // (ligne, colonne)
+/// (ligne, colonne) ; la ligne est comptée depuis le haut de l'historique,
+/// pour que la sélection suive le défilement.
+type CellPos = (usize, u16);
 
 #[derive(Default)]
 pub struct TerminalView {
@@ -251,10 +253,15 @@ impl TerminalView {
         }
 
         // --- Sélection à la souris ---
+        // Première ligne affichée, comptée depuis le haut de l'historique.
+        let first = {
+            let history = history_len(&mut parser);
+            history - parser.screen().scrollback().min(history)
+        };
         let to_cell = |pos: Pos2| -> CellPos {
             let col = ((pos.x - inner.left()) / char_w).floor().clamp(0.0, (cols - 1) as f32);
             let row = ((pos.y - inner.top()) / row_h).floor().clamp(0.0, (rows - 1) as f32);
-            (row as u16, col as u16)
+            (first + row as usize, col as u16)
         };
         if response.drag_started_by(PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -267,7 +274,7 @@ impl TerminalView {
             }
         }
         if response.drag_stopped_by(PointerButton::Primary) {
-            if let Some(text) = self.selected_text(parser.screen()) {
+            if let Some(text) = self.selected_text(&mut parser) {
                 if !text.trim().is_empty() {
                     ui.ctx().copy_text(text);
                 }
@@ -279,7 +286,7 @@ impl TerminalView {
         // Clic droit : copier la sélection s'il y en a une (sans coller),
         // sinon coller le contenu du presse-papiers.
         if response.secondary_clicked() {
-            if let Some(text) = self.selected_text(parser.screen()) {
+            if let Some(text) = self.selected_text(&mut parser) {
                 ui.ctx().copy_text(text);
                 self.selection = None;
             } else if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
@@ -307,7 +314,6 @@ impl TerminalView {
                     let fraction = ((pos.y - track.top() - thumb_h / 2.0) / travel).clamp(0.0, 1.0);
                     offset = ((1.0 - fraction) * history as f32).round() as usize;
                     parser.screen_mut().set_scrollback(offset);
-                    self.selection = None;
                 }
             }
             let top = track.top() + travel * (1.0 - offset as f32 / history as f32);
@@ -398,18 +404,19 @@ impl TerminalView {
             }
         }
 
-        // Sélection
+        // Sélection (seules ses lignes visibles sont dessinées)
+        let first = history - screen.scrollback().min(history);
         if let Some((start, end)) = self.ordered_selection() {
-            for row in start.0..=end.0 {
-                let from = if row == start.0 { start.1 } else { 0 };
-                let to = if row == end.0 { end.1 } else { cols - 1 };
-                painter.rect_filled(cell_rect(row, from, to - from + 1), 0.0, SELECTION);
+            let last = first + rows as usize - 1;
+            for line in start.0.max(first)..=end.0.min(last) {
+                let from = if line == start.0 { start.1 } else { 0 };
+                let to = if line == end.0 { end.1 } else { cols - 1 };
+                painter.rect_filled(cell_rect((line - first) as u16, from, to - from + 1), 0.0, SELECTION);
             }
         }
 
         // Résultats de recherche visibles
         if let Some(search) = &self.search {
-            let first = history - screen.scrollback().min(history);
             for (index, found) in search.matches.iter().enumerate() {
                 if found.line < first || found.line >= first + rows as usize || found.start >= cols {
                     continue;
@@ -627,9 +634,9 @@ impl TerminalView {
         Some(if a <= b { (a, b) } else { (b, a) })
     }
 
-    fn selected_text(&self, screen: &vt100::Screen) -> Option<String> {
+    fn selected_text(&self, parser: &mut vt100::Parser) -> Option<String> {
         let (start, end) = self.ordered_selection()?;
-        Some(screen.contents_between(start.0, start.1, end.0, end.1 + 1))
+        Some(text_between(parser, start, end))
     }
 }
 
@@ -818,6 +825,38 @@ fn find_matches(parser: &mut vt100::Parser, pattern: &regex::Regex) -> Vec<Match
     }
     parser.screen_mut().set_scrollback(saved);
     matches
+}
+
+/// Texte entre deux positions (incluses) de l'historique et de l'écran. La
+/// sélection peut dépasser l'écran : on la lit par tranches en faisant défiler.
+fn text_between(parser: &mut vt100::Parser, start: CellPos, end: CellPos) -> String {
+    let (rows, cols) = parser.screen().size();
+    let (rows, cols) = (rows.get() as usize, cols.get());
+    let saved = parser.screen().scrollback();
+    let history = history_len(parser);
+    let mut text = String::new();
+    let mut line = start.0;
+    while line <= end.0 {
+        // Afficher `line` en haut de l'écran (ou au plus près).
+        let offset = history.saturating_sub(line);
+        parser.screen_mut().set_scrollback(offset);
+        let first = history - offset;
+        if line >= first + rows {
+            break; // au-delà de la dernière ligne
+        }
+        let last = end.0.min(first + rows - 1);
+        let (r0, r1) = ((line - first) as u16, (last - first) as u16);
+        let c0 = if line == start.0 { start.1 } else { 0 };
+        let c1 = if last == end.0 { end.1 + 1 } else { cols };
+        let screen = parser.screen();
+        text.push_str(&screen.contents_between(r0, c0, r1, c1));
+        if last < end.0 && !screen.row_wrapped(r1) {
+            text.push('\n');
+        }
+        line = last + 1;
+    }
+    parser.screen_mut().set_scrollback(saved);
+    text
 }
 
 /// Fait défiler l'historique pour afficher la ligne `line` (comptée depuis le
@@ -1136,6 +1175,18 @@ mod tests {
         // Un caractère large occupe deux colonnes.
         let wide = plain(&mut parser, "日本");
         assert_eq!((wide[0].start, wide[0].end), (5, 8));
+    }
+
+    #[test]
+    fn selection_text_spans_history_and_screen() {
+        let text: String = (0..12).map(|i| format!("ligne {i}\r\n")).collect();
+        let mut parser = parser_with(4, 20, &text);
+        parser.screen_mut().set_scrollback(1);
+        // De la ligne 2 (colonne 2) à la ligne 10 (colonne 7) : plus haut que l'écran.
+        let got = text_between(&mut parser, (2, 2), (10, 7));
+        let want: Vec<String> = (2..=10).map(|i| format!("ligne {i}")).collect();
+        assert_eq!(got, want.join("\n")[2..]);
+        assert_eq!(parser.screen().scrollback(), 1);
     }
 
     #[test]
