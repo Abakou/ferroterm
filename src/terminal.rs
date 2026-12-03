@@ -51,11 +51,41 @@ const SEARCH_COUNT_WIDTH: f32 = 76.0;
 /// pour que la sélection suive le défilement.
 type CellPos = (usize, u16);
 
+/// Une sélection, de `anchor` (point de départ) à `head` (suit la souris), incluses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Selection {
+    anchor: CellPos,
+    head: CellPos,
+    /// Garder une sélection d'une seule cellule (mot d'une lettre) : en
+    /// glissant, une seule cellule ne compte pas comme une sélection.
+    single: bool,
+}
+
+impl Selection {
+    fn new(anchor: CellPos, head: CellPos) -> Self {
+        Self { anchor, head, single: false }
+    }
+
+    /// Début et fin dans l'ordre ; `None` si la sélection est vide.
+    fn range(&self) -> Option<(CellPos, CellPos)> {
+        let (a, b) = (self.anchor, self.head);
+        if a == b && !self.single {
+            return None;
+        }
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+}
+
 #[derive(Default)]
 pub struct TerminalView {
     size: (u16, u16), // (lignes, colonnes)
-    selection: Option<(CellPos, CellPos)>,
+    /// Sélections (plusieurs avec Ctrl) ; la dernière est celle en cours.
+    selections: Vec<Selection>,
+    /// Dernier point cliqué : départ d'un Maj+clic s'il n'y a pas de sélection.
+    anchor: Option<CellPos>,
     scroll_accum: f32,
+    /// Défilement automatique en cours quand on glisse au-delà du bord.
+    drag_scroll: f32,
     /// Taille de police de ce terminal (zoom) ; `None` = taille normale.
     pub font_size: Option<f32>,
     /// Demande le focus clavier à la prochaine image (ex. après connexion).
@@ -140,7 +170,7 @@ impl TerminalView {
         if self.size != (rows, cols) {
             parser.set_size(nonzero(rows), nonzero(cols));
             self.size = (rows, cols);
-            self.selection = None;
+            self.selections.clear();
             out.resize = Some((cols, rows));
         }
 
@@ -206,7 +236,7 @@ impl TerminalView {
             }
             if !out.input.is_empty() {
                 parser.screen_mut().set_scrollback(0);
-                self.selection = None;
+                self.selections.clear();
             }
         }
 
@@ -253,6 +283,39 @@ impl TerminalView {
         }
 
         // --- Sélection à la souris ---
+        // Maj+clic : étendre la sélection ; Ctrl+glisser : ajouter une sélection ;
+        // double-clic : un mot ; triple-clic : une ligne. Toute sélection est copiée.
+        let (shift, ctrl, press) = ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.pointer.press_origin()));
+        let dragging = response.dragged_by(PointerButton::Primary);
+
+        // Glisser au-delà du haut ou du bas fait défiler l'historique, d'autant
+        // plus vite que le pointeur s'éloigne du bord.
+        let mut beyond = 0.0;
+        if dragging && !alternate {
+            if let Some(pos) = response.interact_pointer_pos() {
+                beyond = if pos.y < inner.top() {
+                    pos.y - inner.top()
+                } else if pos.y > inner.bottom() {
+                    pos.y - inner.bottom()
+                } else {
+                    0.0
+                };
+            }
+        }
+        if beyond != 0.0 {
+            let speed = 6.0 + beyond.abs() / row_h * 10.0; // lignes par seconde
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            self.drag_scroll -= beyond.signum() * speed * dt;
+            let lines = self.drag_scroll.trunc() as i64;
+            self.drag_scroll -= lines as f32;
+            if lines != 0 {
+                scroll_history(&mut parser, lines);
+            }
+            ui.ctx().request_repaint();
+        } else {
+            self.drag_scroll = 0.0;
+        }
+
         // Première ligne affichée, comptée depuis le haut de l'historique.
         let first = {
             let history = history_len(&mut parser);
@@ -263,32 +326,71 @@ impl TerminalView {
             let row = ((pos.y - inner.top()) / row_h).floor().clamp(0.0, (rows - 1) as f32);
             (first + row as usize, col as u16)
         };
+        let mut copy = false;
         if response.drag_started_by(PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(pos) = press.or(response.interact_pointer_pos()) {
                 let cell = to_cell(pos);
-                self.selection = Some((cell, cell));
+                if shift {
+                    // Le point de départ reste celui de la sélection en cours.
+                    let anchor = self.selections.pop().map(|s| s.anchor).or(self.anchor).unwrap_or(cell);
+                    self.selections.push(Selection::new(anchor, cell));
+                } else {
+                    if !ctrl {
+                        self.selections.clear();
+                    }
+                    self.selections.push(Selection::new(cell, cell));
+                    self.anchor = Some(cell);
+                }
             }
-        } else if response.dragged_by(PointerButton::Primary) {
-            if let (Some(pos), Some(sel)) = (response.interact_pointer_pos(), self.selection.as_mut()) {
-                sel.1 = to_cell(pos);
+        }
+        if dragging {
+            if let (Some(pos), Some(sel)) = (response.interact_pointer_pos(), self.selections.last_mut()) {
+                sel.head = to_cell(pos);
             }
         }
         if response.drag_stopped_by(PointerButton::Primary) {
+            copy = true;
+        }
+        if let Some(cell) = response.interact_pointer_pos().map(to_cell) {
+            let picked = if response.triple_clicked() {
+                Some(line_bounds(&mut parser, cell.0))
+            } else if response.double_clicked() {
+                word_bounds(&mut parser, cell)
+            } else {
+                None
+            };
+            if let Some((start, end)) = picked {
+                if !ctrl {
+                    self.selections.clear();
+                }
+                // Le premier clic d'un double-clic a pu commencer une sélection : on la remplace.
+                self.selections.retain(|s| s.range().is_some());
+                self.selections.push(Selection { anchor: start, head: end, single: true });
+                copy = true;
+            } else if response.clicked() {
+                if shift {
+                    let anchor = self.selections.pop().map(|s| s.anchor).or(self.anchor).unwrap_or(cell);
+                    self.selections.push(Selection::new(anchor, cell));
+                    copy = true;
+                } else if !ctrl {
+                    self.selections.clear();
+                    self.anchor = Some(cell);
+                }
+            }
+        }
+        if copy {
             if let Some(text) = self.selected_text(&mut parser) {
                 if !text.trim().is_empty() {
                     ui.ctx().copy_text(text);
                 }
             }
         }
-        if response.clicked() {
-            self.selection = None;
-        }
         // Clic droit : copier la sélection s'il y en a une (sans coller),
         // sinon coller le contenu du presse-papiers.
         if response.secondary_clicked() {
             if let Some(text) = self.selected_text(&mut parser) {
                 ui.ctx().copy_text(text);
-                self.selection = None;
+                self.selections.clear();
             } else if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 paste(&mut out.input, &text, bracketed);
             }
@@ -406,7 +508,7 @@ impl TerminalView {
 
         // Sélection (seules ses lignes visibles sont dessinées)
         let first = history - screen.scrollback().min(history);
-        if let Some((start, end)) = self.ordered_selection() {
+        for (start, end) in self.selections.iter().filter_map(Selection::range) {
             let last = first + rows as usize - 1;
             for line in start.0.max(first)..=end.0.min(last) {
                 let from = if line == start.0 { start.1 } else { 0 };
@@ -613,7 +715,7 @@ impl TerminalView {
                 if let Some(found) = search.matches.get(search.current) {
                     reveal(&mut parser, found.line);
                 }
-                self.selection = None;
+                self.selections.clear();
                 ui.ctx().request_repaint();
             }
         }
@@ -626,17 +728,15 @@ impl TerminalView {
         out
     }
 
-    fn ordered_selection(&self) -> Option<(CellPos, CellPos)> {
-        let (a, b) = self.selection?;
-        if a == b {
+    /// Texte de toutes les sélections, de haut en bas, une par ligne.
+    fn selected_text(&self, parser: &mut vt100::Parser) -> Option<String> {
+        let mut ranges: Vec<_> = self.selections.iter().filter_map(Selection::range).collect();
+        if ranges.is_empty() {
             return None;
         }
-        Some(if a <= b { (a, b) } else { (b, a) })
-    }
-
-    fn selected_text(&self, parser: &mut vt100::Parser) -> Option<String> {
-        let (start, end) = self.ordered_selection()?;
-        Some(text_between(parser, start, end))
+        ranges.sort();
+        let parts: Vec<String> = ranges.into_iter().map(|(start, end)| text_between(parser, start, end)).collect();
+        Some(parts.join("\n"))
     }
 }
 
@@ -825,6 +925,110 @@ fn find_matches(parser: &mut vt100::Parser, pattern: &regex::Regex) -> Vec<Match
     }
     parser.screen_mut().set_scrollback(saved);
     matches
+}
+
+/// Contenu de chaque colonne d'une ligne de l'historique (la moitié droite d'un
+/// caractère large répète le caractère), et si la ligne continue sur la suivante
+/// (retour à la ligne automatique). `None` au-delà de la dernière ligne.
+fn line_cells(parser: &mut vt100::Parser, line: usize) -> Option<(Vec<String>, bool)> {
+    let (rows, cols) = parser.screen().size();
+    let (rows, cols) = (rows.get() as usize, cols.get());
+    let saved = parser.screen().scrollback();
+    let history = history_len(parser);
+    let offset = history.saturating_sub(line);
+    parser.screen_mut().set_scrollback(offset);
+    let first = history - offset;
+    let result = (line < first + rows).then(|| {
+        let row = (line - first) as u16;
+        let screen = parser.screen();
+        let mut cells: Vec<String> = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let text = match screen.cell(row, col) {
+                Some(cell) if cell.is_wide_continuation() => cells.last().cloned().unwrap_or_default(),
+                Some(cell) => cell.contents().to_string(),
+                None => String::new(),
+            };
+            cells.push(text);
+        }
+        (cells, screen.row_wrapped(row))
+    });
+    parser.screen_mut().set_scrollback(saved);
+    result
+}
+
+/// Caractère faisant partie d'un mot pour le double-clic : lettres, chiffres
+/// et les signes des chemins, adresses et options (`/var/log`, `a.b-c_d`, `user@host`).
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || "_-./~@%+#$?&=".contains(c))
+}
+
+/// Début et fin du mot sous `cell`, en suivant les retours à la ligne
+/// automatiques. `None` si la cellule n'est pas dans un mot.
+fn word_bounds(parser: &mut vt100::Parser, cell: CellPos) -> Option<(CellPos, CellPos)> {
+    let (cells, wrapped) = line_cells(parser, cell.0)?;
+    if !cells.get(cell.1 as usize).is_some_and(|c| is_word(c)) {
+        return None;
+    }
+    // Vers la gauche.
+    let (mut line, mut col) = (cell.0, cell.1 as usize);
+    let mut current = cells.clone();
+    loop {
+        if col > 0 {
+            if is_word(&current[col - 1]) {
+                col -= 1;
+                continue;
+            }
+            break;
+        }
+        match line.checked_sub(1).and_then(|l| line_cells(parser, l)) {
+            Some((prev, true)) if prev.last().is_some_and(|c| is_word(c)) => {
+                line -= 1;
+                col = prev.len() - 1;
+                current = prev;
+            }
+            _ => break,
+        }
+    }
+    let start = (line, col as u16);
+    // Vers la droite.
+    let (mut line, mut col) = (cell.0, cell.1 as usize);
+    let (mut current, mut wrapped) = (cells, wrapped);
+    loop {
+        if col + 1 < current.len() {
+            if is_word(&current[col + 1]) {
+                col += 1;
+                continue;
+            }
+            break;
+        }
+        if !wrapped {
+            break;
+        }
+        match line_cells(parser, line + 1) {
+            Some((next, next_wrapped)) if next.first().is_some_and(|c| is_word(c)) => {
+                line += 1;
+                col = 0;
+                current = next;
+                wrapped = next_wrapped;
+            }
+            _ => break,
+        }
+    }
+    Some((start, (line, col as u16)))
+}
+
+/// Début et fin de la ligne logique contenant `line` (lignes repliées comprises).
+fn line_bounds(parser: &mut vt100::Parser, line: usize) -> (CellPos, CellPos) {
+    let cols = parser.screen().size().1.get();
+    let mut start = line;
+    while start > 0 && line_cells(parser, start - 1).is_some_and(|(_, wrapped)| wrapped) {
+        start -= 1;
+    }
+    let mut end = line;
+    while line_cells(parser, end).is_some_and(|(_, wrapped)| wrapped) {
+        end += 1;
+    }
+    ((start, 0), (end, cols - 1))
 }
 
 /// Texte entre deux positions (incluses) de l'historique et de l'écran. La
@@ -1187,6 +1391,29 @@ mod tests {
         let want: Vec<String> = (2..=10).map(|i| format!("ligne {i}")).collect();
         assert_eq!(got, want.join("\n")[2..]);
         assert_eq!(parser.screen().scrollback(), 1);
+    }
+
+    #[test]
+    fn double_click_word_follows_wrapping() {
+        // 10 colonnes : « /var/log/syslog » est replié sur deux lignes.
+        let mut parser = parser_with(4, 10, "voir /var/log/syslog ok\r\n");
+        // Lignes : « voir /var/ », « log/syslog », «  ok ».
+        assert_eq!(word_bounds(&mut parser, (0, 7)), Some(((0, 5), (1, 9))));
+        assert_eq!(word_bounds(&mut parser, (1, 1)), Some(((0, 5), (1, 9))));
+        assert_eq!(word_bounds(&mut parser, (0, 1)), Some(((0, 0), (0, 3))));
+        assert_eq!(word_bounds(&mut parser, (0, 4)), None); // espace
+        assert_eq!(word_bounds(&mut parser, (2, 2)), Some(((2, 1), (2, 2))));
+        assert_eq!(line_bounds(&mut parser, 1), ((0, 0), (2, 9)));
+    }
+
+    #[test]
+    fn multiple_selections_are_copied_in_order() {
+        let mut parser = parser_with(4, 20, "un deux\r\ntrois\r\n");
+        let mut view = TerminalView::default();
+        view.selections.push(Selection { anchor: (1, 0), head: (1, 4), single: true });
+        view.selections.push(Selection { anchor: (0, 3), head: (0, 6), single: true });
+        view.selections.push(Selection::new((0, 0), (0, 0))); // vide : ignorée
+        assert_eq!(view.selected_text(&mut parser).as_deref(), Some("deux\ntrois"));
     }
 
     #[test]
