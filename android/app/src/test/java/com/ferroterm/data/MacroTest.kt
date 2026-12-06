@@ -22,6 +22,21 @@ class MacroTest {
         assertEquals("sudo apt update; sudo apt upgrade -y", macro.commandLine())
     }
 
+    @Test
+    fun parametresAvecValeurParDefaut() {
+        val tar = Macro(commands = "tar {{options=-cvf}} {{name}}.tar {{files}}\necho {{name}} done")
+        assertEquals(listOf(MacroParam("options", "-cvf"), MacroParam("name", ""), MacroParam("files", "")), tar.params)
+        val resolved = tar.withValues(mapOf("name" to "archive", "files" to "fichier.txt"))
+        assertEquals("tar -cvf archive.tar fichier.txt; echo archive done", resolved.commandLine())
+    }
+
+    @Test
+    fun accoladesDuShellIgnorees() {
+        val shell = Macro(commands = "echo \${HOME} {a,b} {} {{1x}} {{a b}} {name}\nawk '{print \$1}'\nfind . -exec rm {} \\;")
+        assertTrue(shell.params.isEmpty())
+        assertEquals(shell, shell.withValues(emptyMap()))
+    }
+
     /** Fichier du bureau : `auto_run` (et l'ancien nom `run_on_click` ignoré sans erreur). */
     @Test
     fun formatDuBureau() {

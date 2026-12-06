@@ -61,6 +61,8 @@ pub struct FerroApp {
     /// Macro qui doit prendre le focus clavier à la prochaine image (navigation ↑/↓).
     macro_focus: Option<u64>,
     macro_editor: Option<MacroEditor>,
+    /// Valeurs demandées avant d'envoyer une macro paramétrée.
+    macro_params: Option<MacroParams>,
     filter: String,
     selected_session: Option<u64>,
     editor: Option<Editor>,
@@ -189,6 +191,16 @@ enum SideView {
 struct MacroEditor {
     item: Macro,
     error: Option<String>,
+}
+
+/// Macro paramétrée en attente de ses valeurs avant d'être envoyée.
+struct MacroParams {
+    id: u64,
+    execute: bool,
+    /// Nom du paramètre et valeur saisie (pré-remplie avec la valeur par défaut).
+    values: Vec<(String, String)>,
+    /// Le premier champ doit prendre le focus à la prochaine image.
+    focus: bool,
 }
 
 /// Réglages de coloration des mots-clés en cours de modification.
@@ -480,6 +492,7 @@ impl FerroApp {
             selected_macro: None,
             macro_focus: None,
             macro_editor: None,
+            macro_params: None,
             filter: String::new(),
             selected_session: None,
             editor: None,
@@ -1061,8 +1074,20 @@ impl FerroApp {
 
     /// Envoie une macro au terminal de l'onglet actif : exécutée (chaque ligne
     /// suivie d'Entrée) ou seulement posée sur la ligne de commande.
+    /// Une macro paramétrée demande d'abord ses valeurs.
     fn send_macro(&mut self, id: u64, execute: bool) {
         let Some(item) = self.store.get_macro(id) else { return };
+        let params = item.params();
+        if params.is_empty() {
+            let item = item.clone();
+            self.send_macro_resolved(&item, execute);
+        } else {
+            let values = params.into_iter().map(|p| (p.name, p.default)).collect();
+            self.macro_params = Some(MacroParams { id, execute, values, focus: true });
+        }
+    }
+
+    fn send_macro_resolved(&mut self, item: &Macro, execute: bool) {
         let input = if execute { item.input() } else { item.command_line().into_bytes() };
         let name = item.name.clone();
         match self.tabs.get_mut(self.active) {
@@ -2874,6 +2899,7 @@ impl FerroApp {
         self.export_dialog(ctx);
         self.import_unlock_dialog(ctx);
         self.macro_editor_dialog(ctx);
+        self.macro_params_dialog(ctx);
         self.edit_upload_dialog(ctx);
         self.highlight_editor_dialog(ctx);
 
@@ -3418,6 +3444,14 @@ impl FerroApp {
                     .small()
                     .color(theme::p().text_dim),
             );
+            ui.label(
+                RichText::new(
+                    "Paramètres : {{nom}} ou {{nom=valeur par défaut}}, demandés au lancement. \
+                     Ex. : tar {{options=-cvf}} {{archive}}.tar {{fichiers}}",
+                )
+                .small()
+                .color(theme::p().text_dim),
+            );
             ui.add_space(6.0);
             ui.checkbox(&mut editor.item.auto_run, "Exécution automatique");
             ui.label(
@@ -3455,6 +3489,63 @@ impl FerroApp {
                 self.selected_macro = Some(self.store.save_macro(item));
                 self.save_store();
             }
+        }
+    }
+
+    /// Valeurs des paramètres d'une macro, avec un aperçu de ce qui sera envoyé.
+    fn macro_params_dialog(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.macro_params else { return };
+        let Some(item) = self.store.get_macro(state.id).cloned() else {
+            self.macro_params = None;
+            return;
+        };
+        let mut send = false;
+        let mut cancel = false;
+
+        theme::modal(ctx, Id::unique("macro_params")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.heading(&item.name);
+            ui.add_space(6.0);
+            egui::Grid::new("macro_params_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                for (index, (name, value)) in state.values.iter_mut().enumerate() {
+                    ui.label(name.as_str());
+                    let response = ui.add(
+                        egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace).desired_width(360.0),
+                    );
+                    if index == 0 && state.focus {
+                        response.request_focus();
+                        state.focus = false;
+                    }
+                    // Entrée dans un champ : envoyer.
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        send = true;
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            let resolved = item.with_values(&state.values);
+            let preview =
+                if state.execute { resolved.lines().collect::<Vec<_>>().join("\n") } else { resolved.command_line() };
+            ui.label(RichText::new("Aperçu").small().color(theme::p().text_dim));
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(preview).monospace());
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                send |= theme::primary_button(ui, if state.execute { "Exécuter" } else { "Poser" }).clicked();
+                cancel = ui.button("Annuler").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+        });
+
+        if cancel {
+            self.macro_params = None;
+        } else if send {
+            let resolved = item.with_values(&state.values);
+            let execute = state.execute;
+            self.macro_params = None;
+            self.send_macro_resolved(&resolved, execute);
         }
     }
 

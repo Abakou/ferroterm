@@ -11,7 +11,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
@@ -30,12 +33,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +64,11 @@ fun MacroSheet(app: FerrotermApp, onDismiss: () -> Unit, onSend: (Macro, execute
     val macros by app.macros.macros.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<Macro?>(null) }
     var toDelete by remember { mutableStateOf<Macro?>(null) }
+    /** Macro paramétrée dont on demande les valeurs, et l'action choisie (exécuter ou poser). */
+    var asking by remember { mutableStateOf<Pair<Macro, Boolean>?>(null) }
+    val launch = { macro: Macro, execute: Boolean ->
+        if (macro.params.isEmpty()) onSend(macro, execute) else asking = macro to execute
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
@@ -78,8 +91,8 @@ fun MacroSheet(app: FerrotermApp, onDismiss: () -> Unit, onSend: (Macro, execute
                 items(macros.sortedBy { it.name.lowercase() }, key = { it.id }) { macro ->
                     MacroItem(
                         macro = macro,
-                        onTap = { onSend(macro, macro.autoRun) },
-                        onOther = { onSend(macro, !macro.autoRun) },
+                        onTap = { launch(macro, macro.autoRun) },
+                        onOther = { launch(macro, !macro.autoRun) },
                         onEdit = { editing = macro },
                         onDelete = { toDelete = macro },
                     )
@@ -93,6 +106,14 @@ fun MacroSheet(app: FerrotermApp, onDismiss: () -> Unit, onSend: (Macro, execute
             initial = macro,
             onSave = { saved -> app.macros.save(saved); editing = null },
             onDismiss = { editing = null },
+        )
+    }
+    asking?.let { (macro, execute) ->
+        MacroParamsDialog(
+            macro = macro,
+            execute = execute,
+            onSend = { resolved -> asking = null; onSend(resolved, execute) },
+            onDismiss = { asking = null },
         )
     }
     toDelete?.let { macro ->
@@ -143,6 +164,49 @@ private fun MacroItem(macro: Macro, onTap: () -> Unit, onOther: () -> Unit, onEd
     )
 }
 
+/** Valeurs des paramètres d'une macro, pré-remplies avec les valeurs par défaut, et aperçu. */
+@Composable
+private fun MacroParamsDialog(macro: Macro, execute: Boolean, onSend: (Macro) -> Unit, onDismiss: () -> Unit) {
+    val params = remember(macro) { macro.params }
+    val values = remember(macro) { mutableStateMapOf(*params.map { it.name to it.default }.toTypedArray()) }
+    val resolved = macro.withValues(values)
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(macro.name) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                params.forEachIndexed { index, param ->
+                    val last = index == params.lastIndex
+                    OutlinedTextField(
+                        value = values[param.name].orEmpty(),
+                        onValueChange = { values[param.name] = it },
+                        label = { Text(param.name) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        keyboardOptions = KeyboardOptions(
+                            autoCorrectEnabled = false,
+                            imeAction = if (last) ImeAction.Send else ImeAction.Next,
+                        ),
+                        keyboardActions = KeyboardActions(onSend = { onSend(resolved) }),
+                        modifier = Modifier.fillMaxWidth().let { if (index == 0) it.focusRequester(focus) else it },
+                    )
+                }
+                Text("Aperçu", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (execute) resolved.lines.joinToString("\n") else resolved.commandLine(),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSend(resolved) }) { Text(if (execute) "Exécuter" else "Poser") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Annuler") } },
+    )
+}
+
 @Composable
 private fun MacroEditor(initial: Macro, onSave: (Macro) -> Unit, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf(initial.name) }
@@ -167,6 +231,7 @@ private fun MacroEditor(initial: Macro, onSave: (Macro) -> Unit, onDismiss: () -
                     value = commands,
                     onValueChange = { commands = it },
                     label = { Text("Commandes (une par ligne)") },
+                    supportingText = { Text("Paramètres : {{nom}} ou {{nom=défaut}}, demandés au lancement") },
                     minLines = 4,
                     maxLines = 10,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),

@@ -34,7 +34,43 @@ data class Macro(
      * par « ; » pour qu'aucun retour chariot ne les lance.
      */
     fun commandLine(): String = lines.joinToString("; ") { it.trim() }
+
+    /** Paramètres de la macro, dans leur ordre d'apparition, chacun une seule fois. */
+    val params: List<MacroParam>
+        get() {
+            val params = LinkedHashMap<String, String>()
+            for (match in PLACEHOLDER.findAll(commands)) {
+                val name = match.groupValues[1]
+                val default = match.groupValues[2]
+                // Une valeur par défaut donnée plus loin vaut pour toutes les occurrences.
+                if (params[name].isNullOrEmpty()) params[name] = default
+            }
+            return params.map { (name, default) -> MacroParam(name, default) }
+        }
+
+    /**
+     * Copie de la macro où chaque paramètre est remplacé par sa valeur (`values` : nom →
+     * valeur ; un paramètre absent prend sa valeur par défaut).
+     */
+    fun withValues(values: Map<String, String>): Macro {
+        val defaults = params.associate { it.name to it.default }
+        val resolved = PLACEHOLDER.replace(commands) { match ->
+            val name = match.groupValues[1]
+            values[name] ?: defaults[name].orEmpty()
+        }
+        return copy(commands = resolved)
+    }
 }
+
+/**
+ * `{{nom}}` ou `{{nom=valeur par défaut}}` ; le nom est fait de lettres, chiffres et `_`
+ * (sans commencer par un chiffre) ; la valeur par défaut s'arrête au premier `}}`, sur
+ * la même ligne. Mêmes règles que la version bureau.
+ */
+private val PLACEHOLDER = Regex("""\{\{([A-Za-z_][A-Za-z0-9_]*)(?:=((?:[^}\n]|\}(?!\}))*))?\}\}""")
+
+/** Paramètre d'une macro, écrit `{{nom}}` ou `{{nom=valeur par défaut}}` dans ses commandes. */
+data class MacroParam(val name: String, val default: String)
 
 @Serializable
 private data class MacroFile(val macros: List<Macro> = emptyList())

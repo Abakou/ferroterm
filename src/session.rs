@@ -278,6 +278,80 @@ impl Macro {
     pub fn command_line(&self) -> String {
         self.lines().map(str::trim).collect::<Vec<_>>().join("; ")
     }
+
+    /// Paramètres de la macro, dans leur ordre d'apparition, chacun une seule fois.
+    pub fn params(&self) -> Vec<MacroParam> {
+        let mut params: Vec<MacroParam> = Vec::new();
+        for (_, param) in placeholders(&self.commands) {
+            match params.iter_mut().find(|p| p.name == param.name) {
+                // Une valeur par défaut donnée plus loin vaut pour toutes les occurrences.
+                Some(known) if known.default.is_empty() => known.default = param.default,
+                Some(_) => {}
+                None => params.push(param),
+            }
+        }
+        params
+    }
+
+    /// Copie de la macro où chaque paramètre est remplacé par sa valeur
+    /// (`values` : nom → valeur ; un paramètre absent prend sa valeur par défaut).
+    pub fn with_values(&self, values: &[(String, String)]) -> Macro {
+        let defaults = self.params();
+        let value_of = |name: &str| {
+            values
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+                .or_else(|| defaults.iter().find(|p| p.name == name).map(|p| p.default.as_str()))
+                .unwrap_or("")
+        };
+        let mut commands = String::with_capacity(self.commands.len());
+        let mut last = 0;
+        for (range, param) in placeholders(&self.commands) {
+            commands.push_str(&self.commands[last..range.start]);
+            commands.push_str(value_of(&param.name));
+            last = range.end;
+        }
+        commands.push_str(&self.commands[last..]);
+        Macro { commands, ..self.clone() }
+    }
+}
+
+/// Paramètre d'une macro, écrit `{{nom}}` ou `{{nom=valeur par défaut}}` dans ses commandes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacroParam {
+    pub name: String,
+    pub default: String,
+}
+
+/// Paramètres écrits dans `text` (`{{nom}}` ou `{{nom=défaut}}`), avec leur
+/// position. Le nom est fait de lettres, chiffres et `_` (sans commencer par
+/// un chiffre) ; la valeur par défaut s'arrête au premier `}}`.
+fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, MacroParam)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while let Some(offset) = text[i..].find("{{") {
+        let start = i + offset;
+        i = start + 1;
+        let body = start + 2;
+        let Some(len) = text[body..].find("}}") else { break };
+        let end = body + len;
+        let inner = &text[body..end];
+        if inner.contains('\n') {
+            continue;
+        }
+        let (name, default) = match inner.split_once('=') {
+            Some((name, default)) => (name, default),
+            None => (inner, ""),
+        };
+        let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid {
+            found.push((start..end + 2, MacroParam { name: name.to_string(), default: default.to_string() }));
+            i = end + 2;
+        }
+    }
+    found
 }
 
 /// Onglet mémorisé pour être rouvert au prochain démarrage.
@@ -758,6 +832,31 @@ mod tests {
     fn macro_command_line_has_no_enter() {
         let item = Macro { id: 1, name: "m".into(), commands: "cd /tmp\r\n\n  ls -la  \n".into(), ..Default::default() };
         assert_eq!(item.command_line(), "cd /tmp; ls -la");
+    }
+
+    #[test]
+    fn macro_params_with_defaults() {
+        let item = Macro {
+            commands: "tar {{options=-cvf}} {{name}}.tar {{files}}\necho {{name}} done".into(),
+            ..Default::default()
+        };
+        let names: Vec<_> = item.params().into_iter().map(|p| (p.name, p.default)).collect();
+        assert_eq!(
+            names,
+            [("options".into(), "-cvf".into()), ("name".into(), String::new()), ("files".into(), String::new())]
+        );
+        let values = [("name".to_string(), "archive".to_string()), ("files".to_string(), "fichier.txt".to_string())];
+        assert_eq!(item.with_values(&values).command_line(), "tar -cvf archive.tar fichier.txt; echo archive done");
+    }
+
+    #[test]
+    fn shell_braces_are_not_params() {
+        let item = Macro {
+            commands: "echo ${HOME} {a,b} {} {{1x}} {{a b}} {name}\nawk '{print $1}'\nfind . -exec rm {} \\;".into(),
+            ..Default::default()
+        };
+        assert!(item.params().is_empty());
+        assert_eq!(item.with_values(&[]).commands, item.commands);
     }
 
     #[test]
