@@ -3850,7 +3850,11 @@ impl FerroApp {
                         );
                         ui.end_row();
                         ui.label("Port");
-                        ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(60.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.port)
+                                .hint_text(default_port.to_string())
+                                .desired_width(60.0),
+                        );
                         ui.end_row();
                         ui.label("Utilisateur");
                         ui.add(
@@ -4892,12 +4896,14 @@ impl FerroApp {
 impl ProfileForm {
     /// `session` : id de la session, pour retrouver le mot de passe enregistré
     /// (`None` pour une nouvelle session, qui n'hérite d'aucun mot de passe).
-    fn new(profile: crate::session::Profile, session: Option<u64>) -> Self {
+    /// Le port habituel du protocole (`default_port`) laisse le champ vide :
+    /// il s'affiche alors en indication.
+    fn new(profile: crate::session::Profile, session: Option<u64>, default_port: u16) -> Self {
         let saved_password =
             session.is_some_and(|id| crate::vault::exists(&crate::vault::Secret::Password(id, profile.id)));
         Self {
             use_key: profile.key_path.is_some(),
-            port: profile.port.to_string(),
+            port: if profile.port == default_port { String::new() } else { profile.port.to_string() },
             profile,
             password: String::new(),
             saved_password,
@@ -4925,8 +4931,9 @@ impl ProfileForm {
         }
     }
 
-    /// Profil vérifié, prêt à enregistrer. En FTP, la clé est ignorée.
-    fn validate(&self, ftp: bool) -> Result<crate::session::Profile, String> {
+    /// Profil vérifié, prêt à enregistrer. En FTP, la clé est ignorée ; un
+    /// port vide vaut `default_port`.
+    fn validate(&self, ftp: bool, default_port: u16) -> Result<crate::session::Profile, String> {
         let mut p = self.profile.clone();
         p.name = p.name.trim().to_string();
         p.host = p.host.trim().to_string();
@@ -4937,7 +4944,9 @@ impl ProfileForm {
         if p.host.is_empty() {
             return Err("L'hôte est obligatoire.".into());
         }
-        p.port = match self.port.trim().parse() {
+        let port = self.port.trim();
+        p.port = match port.parse() {
+            _ if port.is_empty() => default_port,
             Ok(port) if port != 0 => port,
             _ => return Err("Le port doit être un nombre entre 1 et 65535.".into()),
         };
@@ -4964,7 +4973,9 @@ impl Editor {
         let ssh_group = crate::session::ssh_config_group(&session.folder).to_string();
         // Une copie (nouvelle session) n'hérite pas des mots de passe de l'original.
         let vault_id = (!is_new).then_some(session.id);
-        let profiles: Vec<_> = session.profiles().into_iter().map(|p| ProfileForm::new(p, vault_id)).collect();
+        let default_port = session.default_port();
+        let profiles: Vec<_> =
+            session.profiles().into_iter().map(|p| ProfileForm::new(p, vault_id, default_port)).collect();
         let active = session.profile;
         Self {
             selected: profiles.iter().position(|f| f.profile.id == active).unwrap_or(0),
@@ -4990,7 +5001,7 @@ impl Editor {
             .map(|n| if n == 1 { "Nouveau profil".to_string() } else { format!("Nouveau profil {n}") })
             .find(|name| !taken(name))
             .unwrap_or_default();
-        let mut form = ProfileForm::new(profile, None);
+        let mut form = ProfileForm::new(profile, None, self.session.default_port());
         if let Some(source) = self.profiles.get(self.selected) {
             form.port = source.port.clone();
             form.use_key = source.use_key;
@@ -5039,8 +5050,9 @@ impl Editor {
     fn validate(&mut self) -> Result<Session, String> {
         let mut profiles = Vec::new();
         let ftp = self.session.is_ftp();
+        let default_port = self.session.default_port();
         for (index, form) in self.profiles.iter().enumerate() {
-            match form.validate(ftp) {
+            match form.validate(ftp, default_port) {
                 Ok(profile) => profiles.push(profile),
                 Err(e) => {
                     self.selected = index;
@@ -5269,6 +5281,16 @@ mod tests {
         assert_eq!(s.port, 2222);
         assert_eq!(s.key_path, None);
         assert!(s.profiles.is_empty());
+    }
+
+    #[test]
+    fn editor_empty_port_means_default() {
+        // Le port habituel s'affiche en indication, champ vide.
+        let mut editor = Editor::new(Session { host: "h".into(), port: 22, ..Default::default() }, false);
+        assert_eq!(editor.profiles[0].port, "");
+        assert_eq!(editor.validate().unwrap().port, 22);
+        let editor = Editor::new(Session { host: "h".into(), port: 2222, ..Default::default() }, false);
+        assert_eq!(editor.profiles[0].port, "2222");
     }
 
     #[test]
