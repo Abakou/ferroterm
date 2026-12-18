@@ -464,6 +464,39 @@ impl SessionExport {
 /// Groupe où sont rangées les sessions lues dans `~/.ssh/config`.
 pub const SSH_CONFIG_FOLDER: &str = "OpenSSH";
 
+/// Vrai pour le groupe [`SSH_CONFIG_FOLDER`] et ses sous-groupes.
+pub fn in_ssh_config_folder(folder: &str) -> bool {
+    folder.strip_prefix(SSH_CONFIG_FOLDER).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Dossier d'un hôte de `~/.ssh/config` : le groupe OpenSSH, ou ce sous-groupe.
+pub fn ssh_config_folder(group: &str) -> String {
+    let group = crate::ssh_config::normalize_group(group);
+    if group.is_empty() { SSH_CONFIG_FOLDER.into() } else { format!("{SSH_CONFIG_FOLDER}/{group}") }
+}
+
+/// Sous-groupe (dans le groupe OpenSSH) d'un dossier ; vide hors de ce groupe.
+pub fn ssh_config_group(folder: &str) -> &str {
+    if !in_ssh_config_folder(folder) {
+        return "";
+    }
+    folder[SSH_CONFIG_FOLDER.len()..].trim_start_matches('/')
+}
+
+impl Session {
+    /// L'hôte de `~/.ssh/config` que décrit cette session.
+    pub fn ssh_config_host(&self) -> crate::ssh_config::Host {
+        crate::ssh_config::Host {
+            alias: self.name.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            user: self.username.clone(),
+            key: self.key_path.clone(),
+            group: ssh_config_group(&self.folder).to_string(),
+        }
+    }
+}
+
 /// Bilan d'une synchronisation avec `~/.ssh/config`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SshConfigSync {
@@ -504,10 +537,9 @@ pub struct SessionStore {
     /// Coloration des mots-clés dans les terminaux.
     #[serde(default)]
     pub highlighting: crate::highlight::Highlighting,
-    /// Hôtes de `~/.ssh/config` dont la session a été supprimée : ils ne sont
-    /// plus repris, tant qu'ils restent dans le fichier.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ssh_config_hidden: Vec<String>,
+    /// Sessions de `~/.ssh/config` masquées : le fichier n'est ni affiché, ni suivi.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_config_disabled: bool,
     #[serde(default)]
     next_id: u64,
     #[serde(skip)]
@@ -607,56 +639,53 @@ impl SessionStore {
     }
 
     pub fn remove(&mut self, id: u64) {
-        if let Some(session) = self.get(id).filter(|s| s.ssh_config) {
-            let alias = session.name.clone();
-            self.ssh_config_hidden.push(alias);
-        }
         self.sessions.retain(|s| s.id != id);
     }
 
-    /// Met les sessions de `~/.ssh/config` en accord avec ses hôtes : ajout des
-    /// nouveaux (groupe [`SSH_CONFIG_FOLDER`]), mise à jour des autres, retrait
-    /// de ceux qui ont disparu. Une session détachée (modifiée dans Ferroterm)
-    /// ou supprimée n'est pas recréée.
+    /// Met le groupe [`SSH_CONFIG_FOLDER`] en accord exact avec les hôtes de
+    /// `~/.ssh/config` : ajout des nouveaux, mise à jour des autres, retrait de
+    /// ceux qui ont disparu. Les sessions étrangères au fichier rangées dans ce
+    /// groupe remontent à la racine.
     pub fn sync_ssh_config(&mut self, hosts: &[crate::ssh_config::Host]) -> SshConfigSync {
         let mut report = SshConfigSync::default();
-        let known = |alias: &str| hosts.iter().any(|h| h.alias == alias);
-        let hidden_before = self.ssh_config_hidden.len();
-        self.ssh_config_hidden.retain(|alias| known(alias));
-        report.changed |= self.ssh_config_hidden.len() != hidden_before;
+        for session in self.sessions.iter_mut().filter(|s| !s.ssh_config && in_ssh_config_folder(&s.folder)) {
+            session.folder.clear();
+            report.changed = true;
+        }
+        let folders = self.folders.len();
+        self.folders.retain(|f| !in_ssh_config_folder(f));
+        report.changed |= self.folders.len() != folders;
 
-        let hidden = self.ssh_config_hidden.clone();
-        let stale = |s: &Session| s.ssh_config && (!known(&s.name) || hidden.contains(&s.name));
+        let known = |alias: &str| hosts.iter().any(|h| h.alias == alias);
+        let stale = |s: &Session| s.ssh_config && !known(&s.name);
         report.removed = self.sessions.iter().filter(|s| stale(s)).map(|s| s.id).collect();
         self.sessions.retain(|s| !stale(s));
         report.changed |= !report.removed.is_empty();
 
-        for host in hosts.iter().filter(|h| !hidden.contains(&h.alias)) {
-            let linked = self.sessions.iter_mut().find(|s| s.ssh_config && s.name == host.alias);
-            if let Some(session) = linked {
-                let before = (&session.host, session.port, &session.username, &session.key_path);
-                if before != (&host.host, host.port, &host.user, &host.key) {
-                    session.host = host.host.clone();
-                    session.port = host.port;
-                    session.username = host.user.clone();
-                    session.key_path = host.key.clone();
+        for host in hosts {
+            let mirror = Session {
+                name: host.alias.clone(),
+                folder: ssh_config_folder(&host.group),
+                host: host.host.clone(),
+                port: host.port,
+                username: host.user.clone(),
+                key_path: host.key.clone(),
+                ssh_config: true,
+                ..Default::default()
+            };
+            // Tout écart (profils, protocole, groupe…) est défait : le fichier fait foi.
+            match self.sessions.iter_mut().find(|s| s.ssh_config && s.name == host.alias) {
+                Some(session) => {
+                    let mirror = Session { id: session.id, ..mirror };
+                    if *session != mirror {
+                        *session = mirror;
+                        report.changed = true;
+                    }
+                }
+                None => {
+                    self.insert(mirror);
                     report.changed = true;
                 }
-                continue;
-            }
-            let detached = self.sessions.iter().any(|s| s.folder == SSH_CONFIG_FOLDER && s.name == host.alias);
-            if !detached {
-                self.insert(Session {
-                    name: host.alias.clone(),
-                    folder: SSH_CONFIG_FOLDER.into(),
-                    host: host.host.clone(),
-                    port: host.port,
-                    username: host.user.clone(),
-                    key_path: host.key.clone(),
-                    ssh_config: true,
-                    ..Default::default()
-                });
-                report.changed = true;
             }
         }
         report
@@ -673,7 +702,7 @@ impl SessionStore {
 
     /// Crée un groupe vide. Renvoie `false` s'il existe déjà.
     pub fn add_folder(&mut self, path: &str) -> bool {
-        if path.is_empty() || self.has_folder(path) {
+        if path.is_empty() || in_ssh_config_folder(path) || self.has_folder(path) {
             return false;
         }
         self.folders.push(path.to_string());
@@ -683,6 +712,9 @@ impl SessionStore {
     /// Supprime un groupe et ses sous-groupes ; leurs sessions remontent
     /// dans le groupe parent.
     pub fn remove_folder(&mut self, path: &str) {
+        if in_ssh_config_folder(path) {
+            return;
+        }
         let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let inside = |folder: &str| {
             folder.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -750,8 +782,12 @@ impl SessionStore {
                 let profiles = s.profiles();
                 let active = s.profile;
                 s.set_profiles(profiles, active);
-                // Le fichier ~/.ssh/config de ce poste n'est pas celui d'origine.
+                // Le fichier ~/.ssh/config de ce poste n'est pas celui d'origine :
+                // le groupe OpenSSH ne reçoit que ses hôtes.
                 s.ssh_config = false;
+                if in_ssh_config_folder(&s.folder) {
+                    s.folder.clear();
+                }
                 s
             })
             .collect();
@@ -1009,33 +1045,47 @@ mod tests {
             port,
             user: "admin".into(),
             key: None,
+            group: String::new(),
         };
         let mut store = SessionStore::default();
+        // Sessions d'avant : détachée du fichier, ou rangée à la main dans le groupe.
+        store.insert(Session { name: "db".into(), folder: SSH_CONFIG_FOLDER.into(), port: 22, ..Default::default() });
+        store.insert(Session { name: "tv".into(), folder: format!("{SSH_CONFIG_FOLDER}/ftp"), ..Default::default() });
+        store.folders.push(format!("{SSH_CONFIG_FOLDER}/vide"));
         let report = store.sync_ssh_config(&[host("web", 22), host("db", 22), host("old", 22)]);
         assert!(report.changed);
-        assert_eq!(store.sessions.len(), 3);
-        assert!(store.sessions.iter().all(|s| s.ssh_config && s.folder == SSH_CONFIG_FOLDER));
+        assert_eq!(store.sessions.len(), 5);
+        assert!(store.sessions.iter().filter(|s| !s.ssh_config).all(|s| s.folder.is_empty()));
+        assert!(store.sessions.iter().filter(|s| s.ssh_config).all(|s| s.folder == SSH_CONFIG_FOLDER));
+        assert!(store.folders.is_empty());
 
         // Sans changement dans le fichier, rien ne bouge.
         assert_eq!(store.sync_ssh_config(&[host("web", 22), host("db", 22), host("old", 22)]), SshConfigSync::default());
 
-        // « db » est modifiée dans Ferroterm (détachée), « web » supprimée, « old » retirée du fichier.
-        let db = store.sessions.iter().find(|s| s.name == "db").unwrap().id;
-        store.sessions.iter_mut().find(|s| s.id == db).unwrap().ssh_config = false;
-        let web = store.sessions.iter().find(|s| s.name == "web").unwrap().id;
-        store.remove(web);
+        // Changements faits sans passer par le fichier : défaits.
+        let db = store.sessions.iter().find(|s| s.ssh_config && s.name == "db").unwrap().id;
+        let session = store.sessions.iter_mut().find(|s| s.id == db).unwrap();
+        session.folder = "Ailleurs".into();
+        session.protocol = Protocol::Sftp;
         let old = store.sessions.iter().find(|s| s.name == "old").unwrap().id;
         let report = store.sync_ssh_config(&[host("web", 22), host("db", 2222), host("new", 22)]);
         assert_eq!(report.removed, vec![old]);
-        let names: Vec<_> = store.sessions.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["db", "new"]);
-        assert_eq!(store.get(db).unwrap().port, 22);
-        assert_eq!(store.ssh_config_hidden, ["web"]);
+        let linked: Vec<_> = store.sessions.iter().filter(|s| s.ssh_config).map(|s| s.name.as_str()).collect();
+        assert_eq!(linked, ["web", "db", "new"]);
+        let session = store.get(db).unwrap();
+        assert_eq!((session.port, session.folder.as_str(), session.protocol), (2222, SSH_CONFIG_FOLDER, Protocol::Ssh));
 
-        // « web » disparaît du fichier puis y revient : elle est de nouveau reprise.
-        store.sync_ssh_config(&[host("db", 22)]);
-        assert!(store.ssh_config_hidden.is_empty());
-        store.sync_ssh_config(&[host("web", 22), host("db", 22)]);
-        assert!(store.sessions.iter().any(|s| s.name == "web" && s.ssh_config));
+        // Le groupe ne se supprime pas ; ses sous-groupes viennent du fichier seulement.
+        store.remove_folder(SSH_CONFIG_FOLDER);
+        assert!(store.sessions.iter().filter(|s| s.ssh_config).all(|s| s.folder == SSH_CONFIG_FOLDER));
+        assert!(!store.add_folder(&format!("{SSH_CONFIG_FOLDER}/sous")));
+
+        // Sous-groupe donné par le fichier (#@FERO GROUP=…).
+        let grouped = Host { group: "Prod/Web".into(), ..host("new", 22) };
+        store.sync_ssh_config(&[host("web", 22), host("db", 2222), grouped.clone()]);
+        let session = store.sessions.iter().find(|s| s.name == "new").unwrap();
+        assert_eq!(session.folder, format!("{SSH_CONFIG_FOLDER}/Prod/Web"));
+        assert_eq!(session.ssh_config_host(), grouped);
+        assert_eq!(ssh_config_group("OpenSSHX/a"), "");
     }
 }

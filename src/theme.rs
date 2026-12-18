@@ -990,10 +990,13 @@ pub const ICON_COLOR: Icon = Icon("\u{e790}", "\u{eb5c}");
 
 pub const ICON_CHEVRON_DOWN: Icon = Icon("\u{e70d}", "\u{eab4}");
 pub const ICON_CHEVRON_RIGHT: Icon = Icon("\u{e76c}", "\u{eab6}");
+pub const ICON_LOCK: Icon = Icon("\u{e72e}", "\u{ea75}");
 
 /// En-tête de groupe de sessions : chevron, dossier, nom et badge de compte.
-/// Toute la ligne est cliquable ; `open` indique l'état déplié.
-pub fn group_header(ui: &mut egui::Ui, name: &str, count: usize, open: bool, drop_target: bool) -> Response {
+/// Toute la ligne est cliquable ; `open` indique l'état déplié. `locked` marque
+/// un groupe géré hors de Ferroterm (OpenSSH : ~/.ssh/config) : dossier d'une
+/// autre couleur et cadenas devant le nom.
+pub fn group_header(ui: &mut egui::Ui, name: &str, count: usize, open: bool, drop_target: bool, locked: bool) -> Response {
     let height = 24.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -1019,7 +1022,7 @@ pub fn group_header(ui: &mut egui::Ui, name: &str, count: usize, open: bool, dro
         Align2::CENTER_CENTER,
         ICON_FOLDER.get(),
         FontId::proportional(14.0),
-        if open { p().accent_hover } else { p().text_dim },
+        if locked { p().teal } else if open { p().accent_hover } else { p().text_dim },
     );
     // Badge du nombre de sessions, aligné à droite.
     let badge_text = count.to_string();
@@ -1031,7 +1034,19 @@ pub fn group_header(ui: &mut egui::Ui, name: &str, count: usize, open: bool, dro
     painter.rect_filled(badge, 9.0, if response.hovered() { p().surface } else { p().surface_hover });
     painter.galley(badge.center() - badge_galley.size() / 2.0, badge_galley, p().text_dim);
 
-    let name_clip = Rect::from_min_max(rect.left_top() + Vec2::new(48.0, 0.0), badge.left_bottom() - Vec2::new(8.0, 0.0));
+    let mut name_left = 48.0;
+    if locked {
+        painter.text(
+            rect.left_center() + Vec2::new(name_left + 6.0, 0.0),
+            Align2::CENTER_CENTER,
+            ICON_LOCK.get(),
+            FontId::proportional(12.0),
+            p().teal,
+        );
+        name_left += 18.0;
+    }
+    let name_clip =
+        Rect::from_min_max(rect.left_top() + Vec2::new(name_left, 0.0), badge.left_bottom() - Vec2::new(8.0, 0.0));
     painter.with_clip_rect(name_clip).text(
         egui::pos2(name_clip.left(), rect.center().y),
         Align2::LEFT_CENTER,

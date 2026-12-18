@@ -73,7 +73,8 @@ pub struct FerroApp {
     /// modification lors de la dernière lecture : relus s'ils changent.
     ssh_config_files: Vec<PathBuf>,
     ssh_config_stamps: Vec<Option<std::time::SystemTime>>,
-    ssh_config_checked: std::time::Instant,
+    /// La fenêtre avait le focus à l'image précédente.
+    window_focused: bool,
     notice: Option<(String, String)>,
     confirm: Option<Confirm>,
     mkdir_name: Option<String>,
@@ -363,6 +364,8 @@ struct Editor {
     removed: Vec<u64>,
     /// Le nom du profil affiché doit prendre le focus (profil tout juste créé).
     focus_profile_name: bool,
+    /// Hôte de ~/.ssh/config : son sous-groupe dans OpenSSH (`#@FERO GROUP=…`).
+    ssh_group: String,
     error: Option<String>,
 }
 
@@ -418,6 +421,8 @@ enum Action {
     TypeMacro(u64),
     ToggleFiles,
     ToggleMonitor,
+    /// Affiche ou masque les sessions de ~/.ssh/config (et suit ou non le fichier).
+    ToggleSshConfig,
     SetTheme(String),
     /// Ouvre un second groupe d'onglets à droite, avec un terminal local.
     SplitRight,
@@ -529,7 +534,7 @@ impl FerroApp {
             persist_workspace: true,
             ssh_config_files: Vec::new(),
             ssh_config_stamps: Vec::new(),
-            ssh_config_checked: std::time::Instant::now(),
+            window_focused: true,
         };
         // Avant la restauration des onglets : ils peuvent viser ces sessions.
         app.sync_ssh_config();
@@ -581,6 +586,9 @@ impl FerroApp {
 
     /// Relit `~/.ssh/config` et met ses sessions à jour.
     fn sync_ssh_config(&mut self) {
+        if self.store.ssh_config_disabled {
+            return;
+        }
         let Some(config) = crate::ssh_config::load() else { return };
         self.ssh_config_stamps = crate::ssh_config::stamps(&config.files);
         self.ssh_config_files = config.files;
@@ -597,15 +605,16 @@ impl FerroApp {
         }
     }
 
-    /// Relit `~/.ssh/config` si l'un de ses fichiers a changé (toutes les 3 s au
-    /// plus, y compris quand la fenêtre est inactive).
+    /// Relit `~/.ssh/config` si l'un de ses fichiers a changé, quand la fenêtre
+    /// reprend le focus : le fichier se modifie dans une autre application.
+    /// (Au lancement, il est lu une fois ; les écritures de Ferroterm le relisent.)
     fn watch_ssh_config(&mut self, ctx: &egui::Context) {
-        const PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
-        ctx.request_repaint_after(PERIOD);
-        if self.ssh_config_checked.elapsed() < PERIOD {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let regained = focused && !self.window_focused;
+        self.window_focused = focused;
+        if !regained || self.store.ssh_config_disabled {
             return;
         }
-        self.ssh_config_checked = std::time::Instant::now();
         if crate::ssh_config::stamps(&self.ssh_config_files) != self.ssh_config_stamps {
             self.sync_ssh_config();
         }
@@ -955,8 +964,13 @@ impl FerroApp {
             }
             Action::Duplicate(id) => {
                 if let Some(mut session) = self.store.get(id).cloned() {
-                    session.name = format!("{} (copie)", session.name);
-                    session.ssh_config = false;
+                    // Une copie d'un hôte de ~/.ssh/config y devient un nouvel hôte
+                    // (un nom d'hôte ne peut pas contenir d'espace).
+                    session.name = if session.ssh_config {
+                        format!("{}-copie", session.name)
+                    } else {
+                        format!("{} (copie)", session.name)
+                    };
                     self.editor = Some(Editor::new(session, true));
                 }
             }
@@ -1050,9 +1064,41 @@ impl FerroApp {
                     self.save_store();
                 }
             }
+            Action::ToggleSshConfig => {
+                self.store.ssh_config_disabled = !self.store.ssh_config_disabled;
+                if self.store.ssh_config_disabled {
+                    if self.selected_session.and_then(|id| self.store.get(id)).is_some_and(|s| s.ssh_config) {
+                        self.selected_session = None;
+                    }
+                } else {
+                    // Le fichier n'était plus suivi : relu tout de suite.
+                    self.sync_ssh_config();
+                }
+                self.save_store();
+            }
             Action::MoveToFolder { session, folder } => {
                 if let Some(mut s) = self.store.get(session).cloned() {
-                    if s.folder != folder {
+                    let openssh = crate::session::in_ssh_config_folder(&folder);
+                    if s.folder != folder && s.ssh_config && openssh {
+                        // Hôte déplacé dans un autre sous-groupe d'OpenSSH : écrit dans le fichier.
+                        s.folder = folder;
+                        match crate::ssh_config::update(&s.name, &s.ssh_config_host()) {
+                            Ok(()) => {
+                                self.store.update(s);
+                                self.save_store();
+                                self.sync_ssh_config();
+                            }
+                            Err(e) => self.notice = Some(("Déplacement impossible".into(), e)),
+                        }
+                    } else if s.folder != folder && (s.ssh_config || openssh) {
+                        self.notice = Some((
+                            "Déplacement impossible".into(),
+                            "Le groupe OpenSSH reflète ~/.ssh/config : ses sessions y restent, et seuls les hôtes \
+                             de ce fichier y figurent. Pour en ajouter un, utilisez « Nouvel hôte dans ~/.ssh/config… » \
+                             dans le menu du groupe."
+                                .into(),
+                        ));
+                    } else if s.folder != folder {
                         s.folder = folder;
                         self.store.update(s);
                         self.save_store();
@@ -1643,7 +1689,8 @@ impl FerroApp {
         let filter = self.filter.to_lowercase();
         let mut root = FolderNode::default();
         let mut shown = 0;
-        for session in &self.store.sessions {
+        let hide_openssh = self.store.ssh_config_disabled;
+        for session in self.store.sessions.iter().filter(|s| !(hide_openssh && s.ssh_config)) {
             let matches = filter.is_empty()
                 || session.name.to_lowercase().contains(&filter)
                 || session.host.to_lowercase().contains(&filter)
@@ -1661,7 +1708,8 @@ impl FerroApp {
             }
         }
 
-        if self.store.sessions.is_empty() && self.store.folders.is_empty() {
+        let visible = self.store.sessions.iter().any(|s| !(hide_openssh && s.ssh_config));
+        if !visible && self.store.folders.is_empty() {
             ui.add_space(12.0);
             ui.label(RichText::new("Aucune session pour l'instant.").color(theme::p().text_dim));
             ui.label(
@@ -1729,7 +1777,9 @@ impl FerroApp {
             let id = ui.make_persistent_id(("folder", &child_path));
             let stored = ui.data_mut(|d| *d.get_persisted_mut_or(id, true));
             let open = stored || force_open;
-            let header = theme::group_header(ui, name, child.count(), open, dragging);
+            // Le groupe OpenSSH reflète ~/.ssh/config : ni sous-groupe, ni export, ni suppression.
+            let openssh = crate::session::in_ssh_config_folder(&child_path);
+            let header = theme::group_header(ui, name, child.count(), open, dragging, openssh);
             if header.clicked() && !force_open {
                 ui.data_mut(|d| d.insert_persisted(id, !stored));
             }
@@ -1737,9 +1787,13 @@ impl FerroApp {
                 actions.push(Action::MoveToFolder { session: payload.id, folder: child_path.clone() });
             }
             header.context_menu(|ui| {
-                if ui.button(theme::label(&theme::ICON_ADD, "Nouvelle session ici…")).clicked() {
+                let new_here = if openssh { "Nouvel hôte dans ~/.ssh/config…" } else { "Nouvelle session ici…" };
+                if ui.button(theme::label(&theme::ICON_ADD, new_here)).clicked() {
                     actions.push(Action::NewSessionIn(child_path.clone()));
                     ui.close();
+                }
+                if openssh {
+                    return;
                 }
                 if ui.button(theme::label(&theme::ICON_NEW_FOLDER, "Nouveau sous-groupe…")).clicked() {
                     actions.push(Action::NewGroup(child_path.clone()));
@@ -1850,20 +1904,23 @@ impl FerroApp {
                     actions.push(Action::Connect(session.id));
                     ui.close();
                 }
-                ui.menu_button(theme::label(&theme::ICON_SERVER, "Changer de profil"), |ui| {
-                    for profile in session.profiles() {
-                        let active = profile.id == session.profile;
-                        if ui.selectable_label(active, &profile.name).on_hover_text(profile.target(session.default_port())).clicked() {
-                            actions.push(Action::SwitchProfile { session: session.id, profile: profile.id });
+                // ~/.ssh/config ne connaît pas les profils.
+                if !session.ssh_config {
+                    ui.menu_button(theme::label(&theme::ICON_SERVER, "Changer de profil"), |ui| {
+                        for profile in session.profiles() {
+                            let active = profile.id == session.profile;
+                            if ui.selectable_label(active, &profile.name).on_hover_text(profile.target(session.default_port())).clicked() {
+                                actions.push(Action::SwitchProfile { session: session.id, profile: profile.id });
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(theme::label(&theme::ICON_ADD, "Nouveau profil…")).clicked() {
+                            actions.push(Action::NewProfile(session.id));
                             ui.close();
                         }
-                    }
-                    ui.separator();
-                    if ui.button(theme::label(&theme::ICON_ADD, "Nouveau profil…")).clicked() {
-                        actions.push(Action::NewProfile(session.id));
-                        ui.close();
-                    }
-                });
+                    });
+                }
                 ui.separator();
                 if ui.button(theme::label(&theme::ICON_EDIT, "Modifier")).clicked() {
                     actions.push(Action::Edit(session.id));
@@ -2426,6 +2483,8 @@ impl FerroApp {
         }
         let recent: Vec<(u64, String, String)> = {
             let mut sessions = self.store.recent_sessions();
+            let hide_openssh = self.store.ssh_config_disabled;
+            sessions.retain(|s| !(hide_openssh && s.ssh_config));
             sessions.truncate(8);
             sessions.iter().map(|s| (s.id, s.name.clone(), s.target())).collect()
         };
@@ -2927,7 +2986,7 @@ impl FerroApp {
             let text = match confirm {
                 Confirm::DeleteSession(id) => match self.store.get(*id) {
                     Some(s) if s.ssh_config => format!(
-                        "Supprimer la session « {} » ?\nElle vient de ~/.ssh/config, qui n'est pas modifié : elle ne sera plus reprise de ce fichier.",
+                        "Supprimer l'hôte « {} » ?\nIl sera retiré de ~/.ssh/config (une copie du fichier est gardée).",
                         s.name
                     ),
                     s => format!("Supprimer la session « {} » ?", s.map(|s| s.name.as_str()).unwrap_or("?")),
@@ -2975,14 +3034,28 @@ impl FerroApp {
                     if yes {
                         match confirm {
                             Confirm::DeleteSession(id) => {
-                                // Les mots de passe enregistrés de ses profils n'ont plus d'usage.
-                                if let Some(session) = self.store.get(id) {
-                                    for profile in session.profiles() {
-                                        crate::vault::delete(&crate::vault::Secret::Password(id, profile.id));
+                                // Hôte de ~/.ssh/config : retiré du fichier d'abord.
+                                let alias = self.store.get(id).filter(|s| s.ssh_config).map(|s| s.name.clone());
+                                let written = match &alias {
+                                    Some(alias) => crate::ssh_config::delete(alias),
+                                    None => Ok(()),
+                                };
+                                match written {
+                                    Err(e) => self.notice = Some(("Suppression impossible".into(), e)),
+                                    Ok(()) => {
+                                        // Les mots de passe enregistrés de ses profils n'ont plus d'usage.
+                                        if let Some(session) = self.store.get(id) {
+                                            for profile in session.profiles() {
+                                                crate::vault::delete(&crate::vault::Secret::Password(id, profile.id));
+                                            }
+                                        }
+                                        self.store.remove(id);
+                                        self.save_store();
+                                        if alias.is_some() {
+                                            self.sync_ssh_config();
+                                        }
                                     }
                                 }
-                                self.store.remove(id);
-                                self.save_store();
                             }
                             Confirm::DeleteGroup(path) => {
                                 self.store.remove_folder(&path);
@@ -3561,15 +3634,25 @@ impl FerroApp {
         // protocole ou le chiffrement change.
         let default_port = editor.session.default_port();
         let ftp = editor.session.is_ftp();
+        // Hôte de ~/.ssh/config : ni profils, ni protocole, ni groupe à choisir.
+        let openssh = editor.session.ssh_config;
 
         theme::modal(ctx, Id::unique("editor")).show(ctx, |ui| {
-            ui.set_width(660.0);
-            ui.heading(if editor.is_new { "Nouvelle session" } else { "Modifier la session" });
-            if editor.session.ssh_config {
+            ui.set_width(if openssh { 500.0 } else { 660.0 });
+            ui.heading(match (openssh, editor.is_new) {
+                (true, true) => "Nouvel hôte OpenSSH",
+                (true, false) => "Modifier l'hôte OpenSSH",
+                (false, true) => "Nouvelle session",
+                (false, false) => "Modifier la session",
+            });
+            if openssh {
                 ui.label(
-                    RichText::new("Session lue dans ~/.ssh/config. Une fois enregistrée ici, elle ne suivra plus les modifications de ce fichier.")
-                        .small()
-                        .color(theme::p().text_dim),
+                    RichText::new(
+                        "Enregistré dans ~/.ssh/config : nom (Host), hôte (HostName), port, utilisateur et clé \
+                         (IdentityFile). Le mot de passe reste dans le coffre du système.",
+                    )
+                    .small()
+                    .color(theme::p().text_dim),
                 );
             }
             ui.add_space(6.0);
@@ -3579,84 +3662,88 @@ impl FerroApp {
             let mut divider_x = 0.0;
             let columns = ui.horizontal_top(|ui| {
                 // Profils de connexion, à gauche (comme dans Navicat).
-                let left = ui.vertical(|ui| {
-                    ui.set_width(150.0);
-                    ui.set_min_height(280.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Profils").color(theme::p().text_dim));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            add = ui
-                                .small_button(theme::ICON_ADD.get())
-                                .on_hover_text("Nouveau profil, copie du profil affiché")
-                                .clicked();
+                if !openssh {
+                    let left = ui.vertical(|ui| {
+                        ui.set_width(150.0);
+                        ui.set_min_height(280.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Profils").color(theme::p().text_dim));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                add = ui
+                                    .small_button(theme::ICON_ADD.get())
+                                    .on_hover_text("Nouveau profil, copie du profil affiché")
+                                    .clicked();
+                            });
                         });
-                    });
-                    ui.add_space(4.0);
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        for (index, form) in editor.profiles.iter().enumerate() {
-                            let mut job = egui::text::LayoutJob::default();
-                            let name = form.profile.name.trim();
-                            job.append(
-                                if name.is_empty() { "(sans nom)" } else { name },
-                                0.0,
-                                egui::TextFormat::simple(egui::FontId::proportional(13.0), theme::p().text),
-                            );
-                            if form.profile.id == active {
+                        ui.add_space(4.0);
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            for (index, form) in editor.profiles.iter().enumerate() {
+                                let mut job = egui::text::LayoutJob::default();
+                                let name = form.profile.name.trim();
                                 job.append(
-                                    "(actif)",
-                                    6.0,
-                                    egui::TextFormat::simple(egui::FontId::proportional(12.0), theme::p().text_dim),
+                                    if name.is_empty() { "(sans nom)" } else { name },
+                                    0.0,
+                                    egui::TextFormat::simple(egui::FontId::proportional(13.0), theme::p().text),
                                 );
-                            }
-                            let response = ui
-                                .selectable_label(index == editor.selected, job)
-                                .on_hover_text(form.profile.target(default_port));
-                            if response.clicked() {
-                                select = Some(index);
-                            }
-                            if response.double_clicked() {
-                                select = Some(index);
-                                activate = true;
-                            }
-                            response.context_menu(|ui| {
-                                if ui.add_enabled(form.profile.id != active, egui::Button::new("Utiliser ce profil")).clicked() {
+                                if form.profile.id == active {
+                                    job.append(
+                                        "(actif)",
+                                        6.0,
+                                        egui::TextFormat::simple(egui::FontId::proportional(12.0), theme::p().text_dim),
+                                    );
+                                }
+                                let response = ui
+                                    .selectable_label(index == editor.selected, job)
+                                    .on_hover_text(form.profile.target(default_port));
+                                if response.clicked() {
+                                    select = Some(index);
+                                }
+                                if response.double_clicked() {
                                     select = Some(index);
                                     activate = true;
-                                    ui.close();
                                 }
-                                if ui
-                                    .add_enabled(multiple, egui::Button::new(RichText::new("Supprimer").color(theme::p().red)))
-                                    .clicked()
-                                {
-                                    remove = Some(index);
-                                    ui.close();
-                                }
-                            });
-                        }
-                    });
-                })
-                .response
-                .rect;
-                // Trait vertical dessiné après coup, à la hauteur du contenu :
-                // `ui.separator()` prendrait toute la hauteur disponible, et la
-                // fenêtre modale grandirait à chaque image.
-                divider_x = left.right() + 10.0;
-                ui.add_space(20.0);
+                                response.context_menu(|ui| {
+                                    if ui.add_enabled(form.profile.id != active, egui::Button::new("Utiliser ce profil")).clicked() {
+                                        select = Some(index);
+                                        activate = true;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(multiple, egui::Button::new(RichText::new("Supprimer").color(theme::p().red)))
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    })
+                    .response
+                    .rect;
+                    // Trait vertical dessiné après coup, à la hauteur du contenu :
+                    // `ui.separator()` prendrait toute la hauteur disponible, et la
+                    // fenêtre modale grandirait à chaque image.
+                    divider_x = left.right() + 10.0;
+                    ui.add_space(20.0);
+                }
 
                 // Session (commune à tous les profils), puis profil affiché.
                 ui.vertical(|ui| {
                     egui::Grid::new("editor_session").num_columns(2).spacing([10.0, 8.0]).min_col_width(110.0).show(ui, |ui| {
                         use crate::session::{FtpTls, Protocol};
-                        ui.label("Protocole");
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut editor.session.protocol, Protocol::Ssh, "SSH")
-                                .on_hover_text("Terminal, fichiers (SFTP) et supervision du serveur.");
-                            ui.radio_value(&mut editor.session.protocol, Protocol::Sftp, "SFTP")
-                                .on_hover_text("Explorateur de fichiers seul, sans terminal, par SSH (clé ou mot de passe).");
-                            ui.radio_value(&mut editor.session.protocol, Protocol::Ftp, "FTP")
-                                .on_hover_text("Explorateur de fichiers seul, sans terminal.");
-                        });
-                        ui.end_row();
+                        if !openssh {
+                            ui.label("Protocole");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut editor.session.protocol, Protocol::Ssh, "SSH")
+                                    .on_hover_text("Terminal, fichiers (SFTP) et supervision du serveur.");
+                                ui.radio_value(&mut editor.session.protocol, Protocol::Sftp, "SFTP")
+                                    .on_hover_text("Explorateur de fichiers seul, sans terminal, par SSH (clé ou mot de passe).");
+                                ui.radio_value(&mut editor.session.protocol, Protocol::Ftp, "FTP")
+                                    .on_hover_text("Explorateur de fichiers seul, sans terminal.");
+                            });
+                            ui.end_row();
+                        }
                         if ftp {
                             ui.label("Chiffrement");
                             let tls = &mut editor.session.ftp.tls;
@@ -3684,10 +3771,24 @@ impl FerroApp {
                         ui.label("Nom");
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.session.name)
-                                .hint_text("par défaut : l'hôte")
+                                .hint_text(if openssh { "nom de l'hôte (ligne Host)" } else { "par défaut : l'hôte" })
                                 .desired_width(300.0),
                         );
                         ui.end_row();
+                        if openssh {
+                            ui.label("Groupe");
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{} /", crate::session::SSH_CONFIG_FOLDER)).color(theme::p().text_dim));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut editor.ssh_group)
+                                        .hint_text("ex. Prod/Web ; vide = aucun")
+                                        .desired_width(220.0),
+                                )
+                                .on_hover_text("Écrit au-dessus de la ligne Host : #@FERO GROUP=Prod/Web (un commentaire, ignoré par OpenSSH).");
+                            });
+                            ui.end_row();
+                            return;
+                        }
                         ui.label("Dossier");
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.session.folder)
@@ -3705,37 +3806,39 @@ impl FerroApp {
                     let Some(form) = editor.profiles.get_mut(selected) else { return };
                     let passphrase_saved = form.use_key && form.passphrase_saved();
                     egui::Grid::new("editor_profile").num_columns(2).spacing([10.0, 8.0]).min_col_width(110.0).show(ui, |ui| {
-                        ui.label("Profil");
-                        ui.horizontal(|ui| {
-                            let mut output = egui::TextEdit::singleline(&mut form.profile.name)
-                                .hint_text("ex. Prod")
-                                .desired_width(160.0)
-                                .show(ui);
-                            if focus_name {
-                                // Profil tout juste créé : son nom est sélectionné, prêt à être remplacé.
-                                let end = egui::text::CCursor::new(form.profile.name.chars().count());
-                                output
-                                    .state
-                                    .cursor
-                                    .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
-                                output.state.store(ui.ctx(), output.response.id);
-                                output.response.request_focus();
-                            }
-                            if form.profile.id == active {
-                                ui.label(RichText::new("actif").color(theme::p().green))
-                                    .on_hover_text("Profil utilisé pour se connecter à cette session.");
-                            } else if ui
-                                .small_button("Utiliser ce profil")
-                                .on_hover_text("Les prochaines connexions à cette session utiliseront ce profil.")
-                                .clicked()
-                            {
-                                activate = true;
-                            }
-                            if multiple && ui.small_button(RichText::new("Supprimer").color(theme::p().red)).clicked() {
-                                remove = Some(selected);
-                            }
-                        });
-                        ui.end_row();
+                        if !openssh {
+                            ui.label("Profil");
+                            ui.horizontal(|ui| {
+                                let mut output = egui::TextEdit::singleline(&mut form.profile.name)
+                                    .hint_text("ex. Prod")
+                                    .desired_width(160.0)
+                                    .show(ui);
+                                if focus_name {
+                                    // Profil tout juste créé : son nom est sélectionné, prêt à être remplacé.
+                                    let end = egui::text::CCursor::new(form.profile.name.chars().count());
+                                    output
+                                        .state
+                                        .cursor
+                                        .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                                    output.state.store(ui.ctx(), output.response.id);
+                                    output.response.request_focus();
+                                }
+                                if form.profile.id == active {
+                                    ui.label(RichText::new("actif").color(theme::p().green))
+                                        .on_hover_text("Profil utilisé pour se connecter à cette session.");
+                                } else if ui
+                                    .small_button("Utiliser ce profil")
+                                    .on_hover_text("Les prochaines connexions à cette session utiliseront ce profil.")
+                                    .clicked()
+                                {
+                                    activate = true;
+                                }
+                                if multiple && ui.small_button(RichText::new("Supprimer").color(theme::p().red)).clicked() {
+                                    remove = Some(selected);
+                                }
+                            });
+                            ui.end_row();
+                        }
                         ui.label("Hôte");
                         ui.add(
                             egui::TextEdit::singleline(&mut form.profile.host)
@@ -3828,11 +3931,13 @@ impl FerroApp {
                 });
             });
             let rows = columns.response.rect;
-            ui.painter().vline(
-                divider_x,
-                rows.y_range(),
-                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            );
+            if !openssh {
+                ui.painter().vline(
+                    divider_x,
+                    rows.y_range(),
+                    egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                );
+            }
             if let Some(error) = &editor.error {
                 ui.colored_label(theme::p().red, error);
             }
@@ -3868,8 +3973,21 @@ impl FerroApp {
         match editor.validate() {
             Ok(mut session) => {
                 let is_new = editor.is_new;
-                // Modifiée ici, une session de ~/.ssh/config ne suit plus le fichier.
-                session.ssh_config = false;
+                // Hôte de ~/.ssh/config : écrit dans le fichier d'abord. En cas
+                // d'échec, rien n'est enregistré et l'éditeur reste ouvert.
+                if session.ssh_config {
+                    let wanted = session.ssh_config_host();
+                    let written = if is_new {
+                        crate::ssh_config::create(&wanted)
+                    } else {
+                        let old = self.store.get(session.id).map_or(session.name.as_str(), |s| s.name.as_str());
+                        crate::ssh_config::update(old, &wanted)
+                    };
+                    if let Err(e) = written {
+                        editor.error = Some(e);
+                        return;
+                    }
+                }
                 // Secrets saisis, par profil : (id, mot de passe, oublier le mot de passe, oublier la phrase de passe).
                 let secrets: Vec<_> = editor
                     .profiles
@@ -3899,6 +4017,10 @@ impl FerroApp {
                     }
                 }
                 self.save_store();
+                if session.ssh_config {
+                    // La session prend les valeurs telles que relues dans le fichier.
+                    self.sync_ssh_config();
+                }
                 // Secrets dans le coffre du système.
                 use crate::vault::{self, Secret};
                 for profile in removed {
@@ -4579,6 +4701,12 @@ impl FerroApp {
                         actions.push(Action::ToggleMonitor);
                         ui.close();
                     }
+                    let openssh =
+                        if self.store.ssh_config_disabled { "Afficher les sessions OpenSSH" } else { "Cacher les sessions OpenSSH" };
+                    if ui.button(theme::label(&theme::ICON_SERVER, openssh)).clicked() {
+                        actions.push(Action::ToggleSshConfig);
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("Scinder à droite").clicked() {
                         actions.push(Action::SplitRight);
@@ -4821,7 +4949,13 @@ impl ProfileForm {
 }
 
 impl Editor {
-    fn new(session: Session, is_new: bool) -> Self {
+    fn new(mut session: Session, is_new: bool) -> Self {
+        // Nouvelle session dans le groupe OpenSSH : un nouvel hôte de ~/.ssh/config.
+        if is_new && crate::session::in_ssh_config_folder(&session.folder) {
+            session.ssh_config = true;
+            session.protocol = crate::session::Protocol::Ssh;
+        }
+        let ssh_group = crate::session::ssh_config_group(&session.folder).to_string();
         // Une copie (nouvelle session) n'hérite pas des mots de passe de l'original.
         let vault_id = (!is_new).then_some(session.id);
         let profiles: Vec<_> = session.profiles().into_iter().map(|p| ProfileForm::new(p, vault_id)).collect();
@@ -4834,6 +4968,7 @@ impl Editor {
             is_new,
             removed: Vec::new(),
             focus_profile_name: false,
+            ssh_group,
             error: None,
         }
     }
@@ -4930,6 +5065,23 @@ impl Editor {
         s.name = s.name.trim().to_string();
         if s.name.is_empty() {
             s.name = s.host.clone();
+        }
+        if s.ssh_config {
+            // Valeurs écrites telles quelles dans ~/.ssh/config.
+            let invalid = |text: &str| text.contains(|c: char| c.is_whitespace() || "*?!#\"".contains(c));
+            if invalid(&s.name) {
+                return Err("Le nom de l'hôte ne peut contenir ni espace, ni aucun de ces caractères : * ? ! # \"".into());
+            }
+            if invalid(&s.host) || invalid(&s.username) {
+                return Err("L'hôte et l'utilisateur ne peuvent contenir ni espace, ni aucun de ces caractères : * ? ! # \"".into());
+            }
+            s.protocol = crate::session::Protocol::Ssh;
+            s.folder = crate::session::ssh_config_folder(&self.ssh_group);
+        } else if crate::session::in_ssh_config_folder(&s.folder) {
+            return Err(format!(
+                "Le groupe {} est réservé aux hôtes de ~/.ssh/config : choisissez un autre dossier.",
+                crate::session::SSH_CONFIG_FOLDER
+            ));
         }
         Ok(s)
     }
