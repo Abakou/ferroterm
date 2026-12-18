@@ -423,6 +423,8 @@ enum Action {
     ToggleMonitor,
     /// Affiche ou masque les sessions de ~/.ssh/config (et suit ou non le fichier).
     ToggleSshConfig,
+    /// Relit ~/.ssh/config, même si ses dates de modification n'ont pas changé.
+    RefreshSessions,
     SetTheme(String),
     /// Ouvre un second groupe d'onglets à droite, avec un terminal local.
     SplitRight,
@@ -1064,6 +1066,7 @@ impl FerroApp {
                     self.save_store();
                 }
             }
+            Action::RefreshSessions => self.sync_ssh_config(),
             Action::ToggleSshConfig => {
                 self.store.ssh_config_disabled = !self.store.ssh_config_disabled;
                 if self.store.ssh_config_disabled {
@@ -4551,6 +4554,9 @@ impl FerroApp {
                             }
                             if theme::header_button_badged(ui, &theme::ICON_SERVER, "Nouvelle session").clicked() {
                                 actions.push(Action::NewSession);
+                            }
+                            if theme::header_button(ui, &theme::ICON_REFRESH, "Actualiser (relit ~/.ssh/config)").clicked() {
+                                actions.push(Action::RefreshSessions);
                             }
                         });
                         ui.add_space(4.0);
