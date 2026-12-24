@@ -273,8 +273,15 @@ impl Macro {
         bytes
     }
 
-    /// Texte à poser sur la ligne de commande sans l'exécuter : les lignes
+    /// Script complet, une commande par ligne.
+    pub fn script(&self) -> String {
+        self.lines().collect::<Vec<_>>().join("\n")
+    }
+
+    /// Texte à poser sur une seule ligne de commande sans l'exécuter : les lignes
     /// sont jointes par « ; » pour qu'aucun retour chariot ne les lance.
+    /// Réservé aux shells sans collage encadré : un commentaire ou un heredoc
+    /// n'a plus de sens une fois mis sur une ligne.
     pub fn command_line(&self) -> String {
         self.lines().map(str::trim).collect::<Vec<_>>().join("; ")
     }
@@ -327,7 +334,7 @@ pub struct MacroParam {
 /// Paramètres écrits dans `text` (`{{nom}}` ou `{{nom=défaut}}`), avec leur
 /// position. Le nom est fait de lettres, chiffres et `_` (sans commencer par
 /// un chiffre) ; la valeur par défaut s'arrête au premier `}}`.
-fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, MacroParam)> {
+pub(crate) fn placeholders(text: &str) -> Vec<(std::ops::Range<usize>, MacroParam)> {
     let mut found = Vec::new();
     let mut i = 0;
     while let Some(offset) = text[i..].find("{{") {
@@ -868,6 +875,7 @@ mod tests {
     fn macro_command_line_has_no_enter() {
         let item = Macro { id: 1, name: "m".into(), commands: "cd /tmp\r\n\n  ls -la  \n".into(), ..Default::default() };
         assert_eq!(item.command_line(), "cd /tmp; ls -la");
+        assert_eq!(item.script(), "cd /tmp\n  ls -la");
     }
 
     #[test]

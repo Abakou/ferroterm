@@ -615,6 +615,22 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
         .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(22)))
 }
 
+/// Titre d’une fenêtre modale, avec une croix à droite ; vrai si elle est cliquée.
+pub fn modal_header(ui: &mut egui::Ui, title: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let close = header_button(ui, &ICON_CLOSE, "Fermer (Échap)").clicked();
+            // Le titre prend la place restante : trop long, il est coupé avant la croix.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
+            });
+            close
+        })
+        .inner
+    })
+    .inner
+}
+
 /// Indique si une modale a été affichée depuis le dernier appel, et remet l’indicateur à zéro.
 pub fn take_modal_shown() -> bool {
     MODAL_SHOWN.swap(false, Ordering::Relaxed)

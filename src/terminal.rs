@@ -1081,7 +1081,9 @@ fn scroll_history(parser: &mut vt100::Parser, delta: i64) {
     parser.screen_mut().set_scrollback((current + delta).max(0) as usize);
 }
 
-fn paste(out: &mut Vec<u8>, text: &str, bracketed: bool) {
+/// Colle `text` ; encadré (`bracketed`), le shell le garde en saisie sans
+/// exécuter ses lignes.
+pub fn paste(out: &mut Vec<u8>, text: &str, bracketed: bool) {
     // Les terminaux envoient un retour chariot pour chaque fin de ligne.
     let text = text.replace("\r\n", "\n").replace('\n', "\r");
     if bracketed {

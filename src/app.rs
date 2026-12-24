@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Id, Key, RichText};
 
+use crate::bash_syntax;
 use crate::local::{self, LocalShell};
 use crate::session::{Arrangement, Macro, Session, SessionExport, SessionStore};
 
@@ -44,7 +45,7 @@ fn arrangement_of(rows: &[usize]) -> Arrangement {
 const MIN_GROUP_WIDTH: f32 = 160.0;
 const MIN_GROUP_HEIGHT: f32 = 110.0;
 use crate::ssh::{Command, Connection, Event, RemoteEntry, Reply, SftpCommand, TransferUpdate, join_remote};
-use crate::terminal::TerminalView;
+use crate::terminal::{self, TerminalView};
 use crate::theme;
 use crate::win_frame::{self, CaptionButton};
 
@@ -1136,8 +1137,22 @@ impl FerroApp {
         }
     }
 
+    /// Le shell de l'onglet actif accepte un collage de plusieurs lignes sans
+    /// les exécuter (« bracketed paste »).
+    fn pastes_lines(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|tab| tab.conn.parser.lock().expect("parser").screen().bracketed_paste())
+    }
+
     fn send_macro_resolved(&mut self, item: &Macro, execute: bool) {
-        let input = if execute { item.input() } else { item.command_line().into_bytes() };
+        let input = if execute {
+            item.input()
+        } else if self.pastes_lines() {
+            let mut input = Vec::new();
+            terminal::paste(&mut input, &item.script(), true);
+            input
+        } else {
+            item.command_line().into_bytes()
+        };
         let name = item.name.clone();
         match self.tabs.get_mut(self.active) {
             Some(tab) if matches!(tab.state, TabState::Connected) => {
@@ -3498,20 +3513,33 @@ impl FerroApp {
         let mut save = false;
         let mut cancel = false;
 
+        // La zone de texte prend la place disponible : le reste de la fenêtre
+        // (nom, aide, boutons) occupe environ 360 points.
+        let screen = ctx.content_rect().size();
+        let width = (screen.x - 120.0).clamp(480.0, 860.0);
+        let text_height = (screen.y - 400.0).max(120.0);
+
         theme::modal(ctx, Id::unique("macro_editor")).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.heading(if editor.item.id == 0 { "Nouvelle macro" } else { "Modifier la macro" });
+            ui.set_width(width);
+            let title = if editor.item.id == 0 { "Nouvelle macro" } else { "Modifier la macro" };
+            let close = theme::modal_header(ui, title);
             ui.add_space(6.0);
             ui.label("Nom");
             ui.add(egui::TextEdit::singleline(&mut editor.item.name).desired_width(f32::INFINITY));
             ui.add_space(6.0);
             ui.label("Commandes");
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("macro_commands").max_height(text_height).show(ui, |ui| {
+                let font = egui::TextStyle::Monospace.resolve(ui.style());
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let job = bash_syntax::layout_job(text.as_str(), &font, wrap_width);
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
                 ui.add(
                     egui::TextEdit::multiline(&mut editor.item.commands)
                         .font(egui::TextStyle::Monospace)
                         .desired_rows(8)
                         .desired_width(f32::INFINITY)
+                        .layouter(&mut layouter)
                         .hint_text("cd /var/log\ntail -n 50 syslog"),
                 );
             });
@@ -3545,7 +3573,7 @@ impl FerroApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 save = theme::primary_button(ui, "Enregistrer").clicked();
-                cancel = ui.button("Annuler").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+                cancel = close || ui.button("Annuler").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
             });
         });
 
@@ -3570,6 +3598,7 @@ impl FerroApp {
 
     /// Valeurs des paramètres d'une macro, avec un aperçu de ce qui sera envoyé.
     fn macro_params_dialog(&mut self, ctx: &egui::Context) {
+        let pastes_lines = self.pastes_lines();
         let Some(state) = &mut self.macro_params else { return };
         let Some(item) = self.store.get_macro(state.id).cloned() else {
             self.macro_params = None;
@@ -3578,40 +3607,55 @@ impl FerroApp {
         let mut send = false;
         let mut cancel = false;
 
+        // Champs et aperçu défilent chacun de leur côté : les boutons restent
+        // toujours visibles, même pour un long script.
+        let screen = ctx.content_rect().size();
+        let width = (screen.x - 120.0).clamp(480.0, 720.0);
+        let free_height = (screen.y - 240.0).max(160.0);
+        let fields_height = free_height * 0.5;
+
         theme::modal(ctx, Id::unique("macro_params")).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.heading(&item.name);
+            ui.set_width(width);
+            let close = theme::modal_header(ui, &item.name);
             ui.add_space(6.0);
-            egui::Grid::new("macro_params_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                for (index, (name, value)) in state.values.iter_mut().enumerate() {
-                    ui.label(name.as_str());
-                    let response = ui.add(
-                        egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace).desired_width(360.0),
-                    );
-                    if index == 0 && state.focus {
-                        response.request_focus();
-                        state.focus = false;
+            let fields = egui::ScrollArea::vertical().id_salt("macro_fields").max_height(fields_height).show(ui, |ui| {
+                egui::Grid::new("macro_params_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    for (index, (name, value)) in state.values.iter_mut().enumerate() {
+                        ui.label(name.as_str());
+                        let response = ui.add(
+                            egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace).desired_width(width - 150.0),
+                        );
+                        if index == 0 && state.focus {
+                            response.request_focus();
+                            state.focus = false;
+                        }
+                        // Entrée dans un champ : envoyer.
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            send = true;
+                        }
+                        ui.end_row();
                     }
-                    // Entrée dans un champ : envoyer.
-                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        send = true;
-                    }
-                    ui.end_row();
-                }
+                });
             });
             ui.add_space(8.0);
             let resolved = item.with_values(&state.values);
-            let preview =
-                if state.execute { resolved.lines().collect::<Vec<_>>().join("\n") } else { resolved.command_line() };
+            let preview = if state.execute || pastes_lines { resolved.script() } else { resolved.command_line() };
             ui.label(RichText::new("Aperçu").small().color(theme::p().text_dim));
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(preview).monospace());
+                egui::ScrollArea::vertical()
+                    .id_salt("macro_preview")
+                    .max_height(free_height - fields.inner_rect.height())
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        ui.label(bash_syntax::layout_job(&preview, &font, ui.available_width()))
+                    });
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 send |= theme::primary_button(ui, if state.execute { "Exécuter" } else { "Poser" }).clicked();
-                cancel = ui.button("Annuler").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+                cancel = close || ui.button("Annuler").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
             });
         });
 
